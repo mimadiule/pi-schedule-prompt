@@ -9,9 +9,7 @@
  *   <agentDir>/schedule-prompts-settings.json (global) and .pi/schedule-prompts-settings.json (project, trusted only)
  */
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import type { OverlayHandle } from "@earendil-works/pi-tui";
-import { Text } from "@earendil-works/pi-tui";
+import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { CronScheduler } from "./scheduler.js";
 import { loadSettings, type ScheduleSettings, saveSettings } from "./settings.js";
 import { CronStorage } from "./storage.js";
@@ -102,7 +100,7 @@ export default async function (pi: ExtensionAPI) {
           (prompt ? theme.fg("dim", ` → "${prompt}"`) : "");
     }
 
-    return new Text(line, 0, 0);
+    return { render: () => [line] };
   });
 
   // Register the tool once with getter functions
@@ -182,10 +180,8 @@ export default async function (pi: ExtensionAPI) {
 
   // --- Lifecycle events ---
 
-  pi.on("session_start", async (event, ctx) => {
-    if (event.reason !== "startup") {
-      autoCleanupDisabledJobs(ctx);
-    }
+  pi.on("session_start", async (_event, ctx) => {
+    autoCleanupDisabledJobs(ctx);
     initializeSession(ctx);
   });
 
@@ -200,14 +196,17 @@ export default async function (pi: ExtensionAPI) {
   });
 
   // --- Idle tracking for `idle` jobs ---
-  // `agent_settled`, not `agent_end`: pi can start more runs after agent_end
-  // (retries, compaction retry, queued follow-ups); settled is the final-idle signal.
-  pi.on("agent_start", async () => {
+  // omp's `agent_end` can be a non-terminal settle (`willContinue` /
+  // `awaitingAsyncWork` true); only a terminal settle marks the session idle.
+  pi.on("agent_start", async (_event, ctx) => {
+    scheduler?.syncSession();
+    widget?.show(ctx);
     scheduler?.onBusy();
   });
 
-  pi.on("agent_settled", async (event) => {
-    scheduler?.onSettled(event.aborted);
+  pi.on("agent_end", async (event) => {
+    if (event.willContinue || event.awaitingAsyncWork) return;
+    scheduler?.onSettled(false);
   });
 
   pi.on("input", async (event) => {
@@ -220,13 +219,10 @@ export default async function (pi: ExtensionAPI) {
     scheduler?.onUserActivity();
   });
 
-  // Blocking dialogs, including this extension's own /schedule-prompt menus.
-  pi.on("ui_prompt_start", async (event) => {
-    scheduler?.onPromptStart(event.kind);
-  });
-
-  pi.on("ui_prompt_end", async () => {
-    scheduler?.onPromptEnd();
+  // omp has no ui_prompt_start/ui_prompt_end extension events; the
+  // /schedule-prompt command pauses/resumes idle jobs around the add flow.
+  pi.on("user_python", async () => {
+    scheduler?.onUserActivity();
   });
 
   // --- Register /schedule-prompt command ---
@@ -241,20 +237,15 @@ export default async function (pi: ExtensionAPI) {
 
       switch (action) {
         case "Jobs": {
-          // Hide the Jobs overlay while the add flow's dialogs are open —
-          // otherwise it sits on top of them and steals input.
-          let jobsOverlay: OverlayHandle | undefined;
-          // pi reports these dialogs as part of the overlay, which doesn't
-          // pause idle jobs, so pause them here like any question dialog.
+          // omp opens the add flow's dialogs in place of the editor and
+          // closes/reopens the overlay around them, so pause idle jobs here
+          // like any question dialog.
           const wrappedRunAdd = async () => {
-            jobsOverlay?.setHidden(true);
             scheduler.pauseForDialog();
             try {
               await runAddFlow(ctx, storage, scheduler, settings, mySessionId);
             } finally {
               scheduler.resumeAfterDialog();
-              jobsOverlay?.setHidden(false);
-              jobsOverlay?.focus();
             }
           };
           await ctx.ui.custom<void>(
@@ -268,13 +259,7 @@ export default async function (pi: ExtensionAPI) {
                 () => tui.requestRender(),
                 () => done(undefined),
               ),
-            {
-              overlay: true,
-              overlayOptions: { width: "100%", maxHeight: "100%" },
-              onHandle: (h) => {
-                jobsOverlay = h;
-              },
-            },
+            { overlay: true },
           );
           break;
         }

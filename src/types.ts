@@ -1,22 +1,4 @@
-import { type Static, Type } from "typebox";
-
-/**
- * String enum as `{ type: "string", enum: [...] }` (Google-compatible; a union of
- * literals would emit `anyOf`). Same implementation as the `StringEnum` pi's
- * extension view of pi-ai provides at runtime; defined locally because pi-ai's
- * own export (>=1.5) returns a pi-schema type that TypeBox's `Static` can't infer.
- */
-function StringEnum<T extends readonly string[]>(
-  values: T,
-  options?: { description?: string; default?: T[number] },
-) {
-  return Type.Unsafe<T[number]>({
-    type: "string",
-    enum: [...values],
-    ...(options?.description && { description: options.description }),
-    ...(options?.default && { default: options.default }),
-  });
-}
+import { type } from "@oh-my-pi/omptype";
 
 /**
  * Type of cron job
@@ -56,6 +38,8 @@ export interface CronJob {
   nextRun?: string;
   /** Number of times executed */
   runCount: number;
+  /** Optional cap on total executions; the job disables itself once runCount reaches this. */
+  maxRuns?: number;
   /** Optional description */
   description?: string;
   /** If set, run the prompt in a separate in-process session under this model when the job fires, instead of injecting it into the current chat. */
@@ -96,81 +80,42 @@ export interface CronToolDetails {
 /**
  * Tool parameter schema
  */
-export const CronToolParams = Type.Object({
-  action: StringEnum(["add", "remove", "list", "enable", "disable", "update", "cleanup"], {
-    description: "Action to perform. 'cleanup' deletes every disabled job.",
-  }),
-  name: Type.Optional(
-    Type.String({
-      description: "Job name, unique among jobs. Auto-generated if omitted.",
-    })
+export const CronToolParams = type({
+  action: type("'add' | 'remove' | 'list' | 'enable' | 'disable' | 'update' | 'cleanup'").describe(
+    "Action to perform. 'cleanup' deletes every disabled job.",
   ),
-  schedule: Type.Optional(
-    Type.String({
-      description:
-        "Required for add. Format depends on 'type': cron = 6 fields 'sec min hour day month weekday' in local time ('0 */5 * * * *' = every 5 minutes); once = relative '+N' plus s/m/h/d ('+10m', '+2h') or an ISO timestamp at least 5s in the future; interval/idle = N plus s/m/h/d ('30s', '1h'), max 24d. On update, the new schedule must fit the job's existing type.",
-    })
+  "name?": type("string").describe("Job name, unique among jobs. Auto-generated if omitted."),
+  "schedule?": type("string").describe(
+    "Required for add. Format depends on 'type': cron = 6 fields 'sec min hour day month weekday' in local time ('0 */5 * * * *' = every 5 minutes); once = relative '+N' plus s/m/h/d ('+10m', '+2h') or an ISO timestamp at least 5s in the future; interval/idle = N plus s/m/h/d ('30s', '1h'), max 24d. On update, the new schedule must fit the job's existing type.",
   ),
-  prompt: Type.Optional(
-    Type.String({
-      description:
-        "Required for add. The instruction to run when the job fires. Without 'model' it arrives in this chat as a user message, so write it as an instruction to yourself. With 'model' it is the whole task for a session that has no chat history, so include every detail it needs.",
-    })
+  "prompt?": type("string").describe(
+    "Required for add. The instruction to run when the job fires. Without 'model' it arrives in this chat as a user message, so write it as an instruction to yourself. With 'model' it is the whole task for a session that has no chat history, so include every detail it needs.",
   ),
-  jobId: Type.Optional(
-    Type.String({
-      description: "Job ID from the add or list output. Required for remove, enable, disable and update.",
-    })
+  "jobId?": type("string").describe(
+    "Job ID from the add or list output. Required for remove, enable, disable and update.",
   ),
-  type: Type.Optional(
-    StringEnum(["cron", "once", "interval", "idle"], {
-      description:
-        "Job type; must match the schedule's format. 'cron' (default): recurring, 6-field cron. 'once': a single run at a relative ('+10s') or ISO time. 'interval': repeats every duration ('5m'). 'idle': fires once after the user has been inactive for the duration ('10m') and your current turn has finished; it re-arms only after new user activity. Cannot be changed by update.",
-    })
+  "type?": type("'cron' | 'once' | 'interval' | 'idle'").describe(
+    "Job type; must match the schedule's format. 'cron' (default): recurring, 6-field cron. 'once': a single run at a relative ('+10s') or ISO time. 'interval': repeats every duration ('5m'). 'idle': fires once after the user has been inactive for the duration ('10m') and your current turn has finished; it re-arms only after new user activity. Cannot be changed by update.",
   ),
-  description: Type.Optional(
-    Type.String({
-      description: "Optional job description",
-    })
+  "description?": type("string").describe("Optional job description"),
+  "model?": type("string").describe(
+    "Optional. When the job fires, run its prompt in a separate session under this model (e.g. 'haiku', 'sonnet', or 'provider/model-id') instead of sending it to this chat. That session works in the same directory with bash/read/edit/write/grep/find/ls, but cannot see this conversation; a snippet of its reply is posted to this chat. Must be a non-empty string; to switch a job back to inline, remove and re-add it without 'model'.",
   ),
-  model: Type.Optional(
-    Type.String({
-      minLength: 1,
-      description:
-        "Optional. When the job fires, run its prompt in a separate session under this model (e.g. 'haiku', 'sonnet', or 'provider/model-id') instead of sending it to this chat. That session works in the same directory with bash/read/edit/write/grep/find/ls, but cannot see this conversation; a snippet of its reply is posted to this chat. Must be a non-empty string; to switch a job back to inline, remove and re-add it without 'model'.",
-    })
+  "notify?": type("boolean").describe(
+    "Only for jobs with 'model' set. If true, the separate session's result is sent to you as a new message so you can react to it. Default false: the result is shown in chat without interrupting you. Use only for low-frequency jobs.",
   ),
-  notify: Type.Optional(
-    Type.Boolean({
-      description:
-        "Only for jobs with 'model' set. If true, the separate session's result is sent to you as a new message so you can react to it. Default false: the result is shown in chat without interrupting you. Use only for low-frequency jobs.",
-    })
+  "extensions?": type("boolean | string[]").describe(
+    "Only for jobs with 'model' set. Boolean: load all registered extensions; string array: load only these extension package names. Either way the full builtin toolset is available.",
   ),
-  extensions: Type.Optional(
-    Type.Union([
-      Type.Boolean({
-        description:
-          "Only for jobs with 'model' set. If true, the separate session loads all registered extensions and the full builtin toolset.",
-      }),
-      Type.Array(Type.String(), {
-        description:
-          "Only for jobs with 'model' set. The separate session loads only these extension package names, plus the full builtin toolset.",
-      }),
-    ])
+  "skills?": type("boolean | string[]").describe(
+    "Only for jobs with 'model' set. Boolean: load all skills; string array: load only these skill names.",
   ),
-  skills: Type.Optional(
-    Type.Union([
-      Type.Boolean({
-        description: "Only for jobs with 'model' set. If true, the separate session loads all skills.",
-      }),
-      Type.Array(Type.String(), {
-        description: "Only for jobs with 'model' set. The separate session loads only these skill names.",
-      }),
-    ])
+  "maxRuns?": type("number").describe(
+    "Optional. Maximum number of total executions before the job disables itself (positive integer, e.g. 5 = fire 5 times then stop). Works with cron, interval and idle jobs.",
   ),
 });
 
-export type CronToolParamsType = Static<typeof CronToolParams>;
+export type CronToolParamsType = typeof CronToolParams.infer;
 
 /**
  * Event emitted when a job is added, removed, or updated

@@ -6,18 +6,14 @@
  * No subprocess, no extension recursion (noExtensions: true), no persistence.
  */
 
-import type { Model } from "@earendil-works/pi-ai";
+import type { Model } from "@oh-my-pi/pi-ai";
+import type { AgentSession, AgentSessionEvent, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { getAgentDir, SessionManager } from "@oh-my-pi/pi-coding-agent";
 import {
-  type AgentSession,
-  type AgentSessionEvent,
   createAgentSession,
   DefaultResourceLoader,
-  type ExtensionContext,
-  getAgentDir,
-  type ModelRuntime,
-  SessionManager,
   SettingsManager,
-} from "@earendil-works/pi-coding-agent";
+} from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-coding-agent-shim";
 
 const ABORTED_BEFORE_START = "Subagent aborted before it started";
 const DEFAULT_TOOL_NAMES = ["bash", "read", "edit", "write", "grep", "find", "ls"];
@@ -79,38 +75,6 @@ export function getLastAssistantText(session: AgentSession): string {
   return "";
 }
 
-let warnedNoParentRuntime = false;
-
-/**
- * The parent session's ModelRuntime, so the subagent sees the same providers
- * (including ones registered by other extensions) and runtime API keys.
- *
- * pi >=0.80.8 replaced `createAgentSession({ modelRegistry })` with
- * `modelRuntime` and exposes no public accessor for it. `ModelRegistry` wraps
- * the session's runtime in a field that is private only in the TypeScript
- * types (`new ModelRegistry(this._modelRuntime)` in pi's AgentSession), so we
- * read it there. Returns undefined (and warns once) if pi ever renames the
- * field, in which case pi builds a fresh default runtime for the subagent.
- */
-export function parentModelRuntime(ctx: ExtensionContext): ModelRuntime | undefined {
-  const rt = (ctx.modelRegistry as unknown as { runtime?: Partial<ModelRuntime> }).runtime;
-  const looksLikeRuntime =
-    typeof rt?.getAuth === "function" &&
-    typeof rt.getModel === "function" &&
-    typeof rt.hasConfiguredAuth === "function" &&
-    typeof rt.registerProvider === "function";
-  if (looksLikeRuntime) return rt as ModelRuntime;
-  if (!warnedNoParentRuntime) {
-    warnedNoParentRuntime = true;
-    console.warn(
-      "[pi-schedule-prompt] Could not reach the parent session's model runtime; subagent jobs " +
-        "fall back to pi's default runtime (auth.json/models.json). Providers registered by " +
-        "other extensions and runtime-only API keys will be unavailable to subagents.",
-    );
-  }
-  return undefined;
-}
-
 /** Upper bound for each teardown step, so a hung abort or extension shutdown can't wedge the job. */
 const TEARDOWN_STEP_TIMEOUT_MS = 5_000;
 
@@ -150,9 +114,9 @@ async function teardownSubagentSession(
   if (extensionsLoaded) {
     try {
       const runner = session.extensionRunner;
-      if (runner.hasHandlers("session_shutdown")) {
+      if (runner?.hasHandlers("session_shutdown")) {
         await settleWithin(
-          runner.emit({ type: "session_shutdown", reason: "quit" }),
+          runner.emit({ type: "session_shutdown" }),
           TEARDOWN_STEP_TIMEOUT_MS,
           "extension shutdown",
         );
@@ -249,27 +213,22 @@ export async function runSubagentOnce(
       // the parent's providers. With extensions loaded, the subagent gets pi's
       // default runtime and its extensions register their own providers.
       // undefined → pi builds its default runtime from agentDir's auth.json/models.json.
-      modelRuntime: isEnabled(options.extensions) ? undefined : parentModelRuntime(ctx),
+      modelRegistry: ctx.modelRegistry,
       model,
-      tools: isEnabled(options.extensions) ? undefined : DEFAULT_TOOL_NAMES,
+      ...(isEnabled(options.extensions)
+        ? {}
+        : { toolNames: DEFAULT_TOOL_NAMES, restrictToolNames: true }),
       resourceLoader: loader,
     });
 
     let onAbort: (() => void) | undefined;
     let unsubscribe: (() => void) | undefined;
-    // Whether extensions may have received session_start (and so need session_shutdown).
-    let extensionsBound = false;
+    // omp binds preloaded extensions inside createAgentSession, so any
+    // extension loaded here has already seen session_start and needs
+    // session_shutdown in teardown.
+    const extensionsBound = isEnabled(options.extensions);
     try {
-      // Checked before bindExtensions so an aborted job doesn't start (and
-      // then shut down) its extensions. Teardown runs in finally.
       if (signal?.aborted) return { ok: false, error: ABORTED_BEFORE_START };
-      if (isEnabled(options.extensions)) {
-        // Set before awaiting: bindExtensions delivers session_start first and
-        // can still throw afterwards (resource discovery, system prompt rebuild),
-        // and those extensions must then still get session_shutdown.
-        extensionsBound = true;
-        await session.bindExtensions({});
-      }
       if (signal) {
         if (signal.aborted) return { ok: false, error: ABORTED_BEFORE_START };
         onAbort = () => {
@@ -290,15 +249,7 @@ export async function runSubagentOnce(
         }
       });
 
-      await session.prompt(prompt, {
-        // An abort during prompt preflight (input hooks, auth check) is lost:
-        // pi clears the abort flag when the run starts. Re-apply it then.
-        preflightResult: (disposition) => {
-          if (disposition === "started" && signal?.aborted) {
-            session.abort().catch(() => {});
-          }
-        },
-      });
+      await session.prompt(prompt);
       // An abort mid-run makes prompt() resolve normally with partial text.
       if (signal?.aborted) return { ok: false, error: "Subagent aborted" };
 

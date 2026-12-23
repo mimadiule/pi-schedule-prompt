@@ -4,8 +4,6 @@
  * separate group; actions (t/x/c) ignore them.
  */
 
-import type { Component } from "@earendil-works/pi-tui";
-import { matchesKey } from "@earendil-works/pi-tui";
 import { CronScheduler, formatLocal } from "../scheduler.js";
 import type { CronStorage } from "../storage.js";
 import type { CronJob } from "../types.js";
@@ -13,6 +11,20 @@ import type { CronJob } from "../types.js";
 type ConfirmState =
   | { kind: "remove"; id: string; name: string }
   | { kind: "cleanup"; count: number };
+
+/** Raw terminal bytes for the keys this view handles. */
+function matchesKey(data: string, key: string): boolean {
+  switch (key) {
+    case "escape":
+      return data === "\x1b";
+    case "up":
+      return data === "\x1b[A" || data === "\x1bOA";
+    case "down":
+      return data === "\x1b[B" || data === "\x1bOB";
+    default:
+      return data === key;
+  }
+}
 
 const NAME_W = 18;
 const SCHED_W = 16;
@@ -22,7 +34,7 @@ function truncate(s: string, n: number): string {
   return s.length > n ? `${s.substring(0, n - 3)}...` : s;
 }
 
-export class JobsView implements Component {
+export class JobsView {
   private mine: CronJob[] = [];
   private foreign: CronJob[] = [];
   private selectedIndex = 0;

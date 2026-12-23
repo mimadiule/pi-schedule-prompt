@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionContext, UIPromptKind } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { Cron } from "croner";
 import type { CronStorage } from "./storage.js";
 import { runSubagentOnce, type SubagentResult } from "./subagent.js";
@@ -39,6 +39,8 @@ function snippet(text: string): string {
 export class CronScheduler {
   private jobs = new Map<string, Cron>();
   private intervals = new Map<string, NodeJS.Timeout>();
+  /** When each interval job's timer was armed (ms epoch) — for `getNextRun`. */
+  private intervalStarts = new Map<string, number>();
   /** Scheduled (enabled, loaded) `idle` jobs, with when each was scheduled.
    *  A job never fires sooner than its full duration after being scheduled. */
   private idleJobs = new Map<string, { job: CronJob; since: number }>();
@@ -73,6 +75,8 @@ export class CronScheduler {
   private readonly storage: CronStorage;
   private readonly pi: ExtensionAPI;
   private readonly ctx: ExtensionContext;
+  /** Session id the armed timers belong to; undefined until `start()`. */
+  private sessionId: string | undefined;
 
   constructor(storage: CronStorage, pi: ExtensionAPI, ctx: ExtensionContext) {
     this.storage = storage;
@@ -90,6 +94,7 @@ export class CronScheduler {
    */
   start(): void {
     const mySessionId = this.ctx.sessionManager.getSessionId();
+    this.sessionId = mySessionId;
     for (const job of this.storage.getAllJobs()) {
       if (!CronScheduler.isLoadedFor(job, mySessionId)) continue;
       if (job.lastStatus === "running") {
@@ -99,6 +104,26 @@ export class CronScheduler {
         this.scheduleJob(job);
       }
     }
+  }
+
+  /**
+   * Re-read the live session id. Some hosts (Tern) hand extensions a
+   * placeholder id at startup and attach the resumed session later without a
+   * second session_start, so `start()` ran against the wrong id. When the id
+   * changed, drop the timers armed under the old one and re-arm for the new.
+   */
+  syncSession(): void {
+    const live = this.ctx.sessionManager.getSessionId();
+    if (this.sessionId === undefined || this.sessionId === live) return;
+    this.sessionId = live;
+    for (const cron of this.jobs.values()) cron.stop();
+    this.jobs.clear();
+    for (const interval of this.intervals.values()) clearInterval(interval);
+    this.intervals.clear();
+    this.intervalStarts.clear();
+    this.clearIdleTimers();
+    this.idleJobs.clear();
+    this.start();
   }
 
   /** Unbound jobs (no `session` field) load for everyone. */
@@ -128,6 +153,7 @@ export class CronScheduler {
       clearInterval(interval);
     }
     this.intervals.clear();
+    this.intervalStarts.clear();
 
     this.clearIdleTimers();
     this.idleJobs.clear();
@@ -190,6 +216,9 @@ export class CronScheduler {
       const next = cron.nextRun();
       return next || null;
     }
+    const started = this.intervalStarts.get(jobId);
+    const job = started === undefined ? undefined : this.storage.getJob(jobId);
+    if (started !== undefined && job?.intervalMs) return new Date(started + job.intervalMs);
     return null;
   }
 
@@ -246,7 +275,7 @@ export class CronScheduler {
    * reports dialogs nested in an overlay as part of the overlay, so overlays
    * that open dialogs report them with {@link pauseForDialog} themselves.
    */
-  onPromptStart(kind: UIPromptKind): void {
+  onPromptStart(kind: string): void {
     if (kind === "custom") return;
     this.pauseForDialog();
   }
@@ -375,6 +404,7 @@ export class CronScheduler {
           this.executeJob(job);
         }, job.intervalMs);
         this.intervals.set(job.id, interval);
+        this.intervalStarts.set(job.id, Date.now());
       } else if (job.type === "once") {
         // One-shot execution at a specific time
         // Uses Cron with a Date instead of setTimeout to avoid the 32-bit
@@ -434,6 +464,7 @@ export class CronScheduler {
       clearInterval(interval);
       this.intervals.delete(id);
     }
+    this.intervalStarts.delete(id);
 
     this.clearIdleTimer(id);
     this.idleJobs.delete(id);
@@ -491,13 +522,15 @@ export class CronScheduler {
       const nextRun = this.getNextRun(job.id);
       const latest = this.storage.getJob(job.id);
       const currentRunCount = latest?.runCount ?? job.runCount;
+      const newRunCount = currentRunCount + 1;
       this.storage.updateJob(job.id, {
         lastRun: new Date().toISOString(),
         lastStatus: "success",
-        runCount: currentRunCount + 1,
+        runCount: newRunCount,
         nextRun: nextRun?.toISOString(),
       });
 
+      this.enforceMaxRuns(job, newRunCount);
       this.emitChange({ type: "fire", job });
     } catch (error) {
       console.error(`Failed to execute job ${job.id}:`, error);
@@ -567,12 +600,14 @@ export class CronScheduler {
           // snapshot from scheduleJob and would yield a stale count.
           const latest = this.storage.getJob(job.id);
           const currentRunCount = latest?.runCount ?? job.runCount;
+          const newRunCount = currentRunCount + 1;
           this.storage.updateJob(job.id, {
             lastRun: new Date().toISOString(),
             lastStatus: "success",
-            runCount: currentRunCount + 1,
+            runCount: newRunCount,
             nextRun: nextRun?.toISOString(),
           });
+          this.enforceMaxRuns(job, newRunCount);
           this.emitChange({ type: "fire", job });
           try {
             // notify=true: snippet in `content` + followUp/triggerTurn wakes
@@ -640,6 +675,15 @@ export class CronScheduler {
     })();
     this.inflightSubagents.add(run);
     void run.finally(() => this.inflightSubagents.delete(run));
+  }
+
+  /** Disable and unschedule a job once it has reached its `maxRuns` cap. */
+  private enforceMaxRuns(job: CronJob, newRunCount: number): void {
+    if (job.maxRuns === undefined || newRunCount < job.maxRuns) return;
+    const fresh = this.storage.getJob(job.id) ?? job;
+    this.storage.updateJob(job.id, { enabled: false, nextRun: undefined });
+    this.unscheduleJob(job.id);
+    this.emitChange({ type: "update", job: { ...fresh, enabled: false, runCount: newRunCount } });
   }
 
   /**

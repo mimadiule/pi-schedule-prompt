@@ -1,5 +1,4 @@
-import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
+import type { ToolDefinition } from "@oh-my-pi/pi-coding-agent";
 import { nanoid } from "nanoid";
 import { CronScheduler, displaySchedule, formatLocal } from "./scheduler.js";
 import type { JobScope } from "./settings.js";
@@ -62,9 +61,7 @@ export function createCronTool(
                 `Missing required parameters for add action: ${missing.join(" and ")}. You must provide both schedule (e.g., '+10s', '*/5 * * * * *') and prompt (the text to execute). Set 'type' to match the schedule: 'once' for '+10s' or ISO, 'interval'/'idle' for '5m', 'cron' for 6-field cron.`
               );
             }
-
-            // Defense-in-depth — the schema also enforces this with minLength: 1,
-            // but tool callers can bypass the schema by passing params directly.
+            // Defense-in-depth — tool callers can bypass the schema by passing params directly.
             if (params.model !== undefined && params.model.length === 0) {
               throw new Error(
                 "'model' must be a non-empty string. Omit the field for inline (no-model) jobs."
@@ -82,6 +79,9 @@ export function createCronTool(
             }
 
             const type = (params.type || "cron") as CronJobType;
+            if (params.maxRuns !== undefined && (!Number.isInteger(params.maxRuns) || params.maxRuns < 1)) {
+              throw new Error("'maxRuns' must be a positive integer (e.g. 5).");
+            }
             const validated = CronScheduler.validateSchedule(type, params.schedule);
             if (!validated.ok) throw new Error(validated.error);
             const schedule = validated.schedule;
@@ -105,6 +105,7 @@ export function createCronTool(
               notify: params.notify,
               extensions: params.extensions,
               skills: params.skills,
+              maxRuns: params.maxRuns,
               session,
             };
 
@@ -117,11 +118,12 @@ export function createCronTool(
             const modelLine = job.model
               ? `\nModel: ${job.model} (runs in separate session${job.notify ? ", notifies parent" : ""}${job.extensions ? ", extensions" : ""}${job.skills ? ", skills" : ""})`
               : "";
+            const maxRunsLine = job.maxRuns !== undefined ? `\nMax runs: ${job.maxRuns}` : "";
             return {
               content: [
                 {
                   type: "text",
-                  text: `✓ Created cron job "${job.name}" (${job.id})\nType: ${job.type}\nSchedule: ${displaySchedule(job)}\nPrompt: ${job.prompt}${modelLine}`,
+                  text: `✓ Created cron job "${job.name}" (${job.id})\nType: ${job.type}\nSchedule: ${displaySchedule(job)}\nPrompt: ${job.prompt}${modelLine}${maxRunsLine}`,
                 },
               ],
               details,
@@ -261,6 +263,12 @@ export function createCronTool(
             if (params.notify !== undefined) updates.notify = params.notify;
             if (params.extensions !== undefined) updates.extensions = params.extensions;
             if (params.skills !== undefined) updates.skills = params.skills;
+            if (params.maxRuns !== undefined) {
+              if (!Number.isInteger(params.maxRuns) || params.maxRuns < 1) {
+                throw new Error("'maxRuns' must be a positive integer (e.g. 5).");
+              }
+              updates.maxRuns = params.maxRuns;
+            }
 
             if (params.schedule) {
               // Same resolution rules as `add`: relative time (`+5m`) → ISO,
@@ -318,7 +326,8 @@ export function createCronTool(
               }
               lines.push(`  Prompt: ${job.prompt}`);
               lines.push(`  ${lastStr} ${nextStr ? `| ${nextStr}` : ""}`);
-              lines.push(`  Runs: ${job.runCount} | Status: ${job.lastStatus || "pending"}`);
+              const maxRunsStr = job.maxRuns !== undefined ? `/${job.maxRuns}` : "";
+              lines.push(`  Runs: ${job.runCount}${maxRunsStr} | Status: ${job.lastStatus || "pending"}`);
               if (job.description) {
                 lines.push(`  Description: ${job.description}`);
               }
@@ -348,7 +357,7 @@ export function createCronTool(
       }
     },
 
-    renderCall(params, theme) {
+    renderCall(params, _options, theme) {
       const action = params.action;
       const name = params.name || params.jobId || "";
       const actionText = theme.fg("accent", action);
@@ -375,13 +384,13 @@ export function createCronTool(
         default:
           text = `${actionText} cron job`;
       }
-      return new Text(text, 0, 0);
+      return { render: () => [text] };
     },
 
     renderResult(result, _options, theme) {
       if (!result.details) {
         const text = result.content.map((c) => (c.type === "text" ? c.text : "")).join("\n");
-        return new Text(text, 0, 0);
+        return { render: () => [text] };
       }
 
       const details = result.details;
@@ -418,11 +427,12 @@ export function createCronTool(
           if (job.lastRun) {
             lines.push(`  ${theme.fg("dim", "Last run:")} ${formatLocal(job.lastRun)}`);
           }
-          lines.push(`  ${theme.fg("dim", "Runs:")} ${job.runCount}`);
+          const maxRunsStr = job.maxRuns !== undefined ? `/${job.maxRuns}` : "";
+          lines.push(`  ${theme.fg("dim", "Runs:")} ${job.runCount}${maxRunsStr}`);
         }
       }
 
-      return new Text(lines.join("\n"), 0, 0);
+      return { render: () => lines };
     },
   };
 }
