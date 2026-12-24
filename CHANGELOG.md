@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1-mimi.3] - 2026-12-24
+
+### Changed
+
+- README brought in sync with the 0.5.1-mimi.2 fork release: fork/version note, `disableSubagents`, workdir/singleton scope semantics, cross-process lock/watch sync, 15-minute failed-job sweep, inline overlap coalescing, storage/job-binding wording, and project structure.
+
 ## [0.5.1-mimi.2] - 2026-12-24
 
 ### Added

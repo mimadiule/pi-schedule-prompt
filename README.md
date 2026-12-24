@@ -9,13 +9,15 @@ This is the omp port of [pi-schedule-prompt](https://github.com/tintinweb/pi-sch
 <https://github.com/user-attachments/assets/8c723cc4-cf3e-4b6a-abf5-85d4f46c73ba>
 
 > **Status:** omp port with passing lifecycle and integration tests. Natural language scheduling with cron expressions, intervals, relative time, idle triggers, and one-shot timers.
+>
+> **mimi fork:** `0.5.1-mimi.3` (based on upstream 0.5.1, maintained at [mimadiule/omp-heartbeat](https://github.com/mimadiule/omp-heartbeat)). Install the fork release with `omp install npm:omp-heartbeat@0.5.1-mimi.3` (or `omp install npm:omp-heartbeat` once the `latest` dist-tag points here).
 
 ## Why omp-heartbeat (vs upstream pi-schedule-prompt)
 
 | Area | omp-heartbeat |
 |------|---------------|
 | Runtime | Built for omp `19.8.x` (`@oh-my-pi/pi-coding-agent`, `@oh-my-pi/pi-ai`, `@oh-my-pi/pi-tui`) |
-| Storage | omp agent dir (`~/.omp/agent`, or `$PI_CODING_AGENT_DIR`) and project `.omp/` files; legacy `.pi/schedule-prompts.json` is imported once |
+| Storage | Per-project store in omp's agent dir (`~/.omp/agent`, or `$PI_CODING_AGENT_DIR`) at `schedule-prompts/projects/<sha256-of-cwd>.json`; project `.omp/` holds settings only; legacy `.pi/schedule-prompts.json` is imported once when the project is trusted |
 | Lifecycle | Uses omp `agent_end` settle semantics (`willContinue`), emits `session_start` for SDK subagent sessions, and relies on omp `session.dispose()` for `session_shutdown` cleanup |
 | UI | Uses omp `ctx.ui.setWidget` string lines plus `setStatus`; `/schedule-prompt` works in the omp TUI and RPC host |
 | Limits | Optional `maxRuns` cap disables a job automatically after N executions |
@@ -39,7 +41,9 @@ Schedule future prompts with natural language:
   - **Idle** (idle) — runs once after the agent has been idle for a set time, e.g. for maintenance
 - **Per-task model (optional)**: set `model` on a job to run that prompt in a separate in-process agent session — your current chat is not affected
 - **Actions**: add, remove, list, enable, disable, update, cleanup
-- **Auto-cleanup**: Removes disabled jobs on session exit
+- **Auto-cleanup**: Sweeps disabled jobs on session start/shutdown and every 60 seconds while running; failed disabled jobs are kept for 15 minutes so their errors remain readable
+- **Subagent toggle**: `disableSubagents` in settings makes `model` jobs run inline and rejects `model` on add/update while enabled
+- **Overlap coalescing**: If a scheduled inline prompt is still pending or the current chat is busy when the same job fires again, that tick is skipped instead of queued a second time
 
 ### Use Cases
 
@@ -137,7 +141,7 @@ The widget displays below your editor (only when jobs exist):
 `/schedule-prompt` opens a two-item menu:
 
 - **Jobs** — full-screen overlay listing every scheduled prompt in this cwd. Your session's jobs are at the top; jobs bound to other sessions render read-only below. Hotkeys: `↑`/`↓` select, `a` add (opens the input series — name/type/schedule/prompt/scope/singleton/confirm), `t` toggle enabled, `s` toggle scope (session-bound ↔ workdir, shared with all omp sessions in this project), `g` toggle singleton for shared non-idle jobs, `x` remove (with `y/n` confirm), `c` cleanup all disabled jobs, `q`/`esc` close.
-- **Settings** — widget visibility, the default scope for new jobs (`Bind new jobs to session: yes/no`), and `Disable subagent runs (all jobs inline): yes/no`. Persists across sessions.
+- **Settings** — widget visibility, the default scope for new jobs (`Bind new jobs to session: yes/no`), and `Disable subagent runs (all jobs inline): yes/no`. Persists across sessions. The file also supports `defaultSingleton` and `defaultSingletonPreferTui` defaults for new workdir jobs.
 
 ### Tool Parameters (`schedule_prompt`)
 
@@ -150,13 +154,13 @@ The widget displays below your editor (only when jobs exist):
 | `jobId` | string | on `remove` / `enable` / `disable` / `update` | Target job |
 | `type` | `cron` \| `once` \| `interval` \| `idle` | no | Job type. Default `cron`; use `once` for relative times like `+10s`, `idle` to fire after inactivity |
 | `description` | string | no | Free-form note |
-| `model` | non-empty string | no | If set, run the prompt in a fresh in-process agent session with this model instead of injecting into the current chat. Accepts fuzzy names (`haiku`, `sonnet`) or `provider/model-id`. To switch a job from subagent back to inline mode, remove and re-add it without `model` (no in-place clearing) |
+| `model` | non-empty string | no | If set, run the prompt in a fresh in-process agent session with this model instead of injecting into the current chat. Accepts fuzzy names (`haiku`, `sonnet`) or `provider/model-id`. Rejected when `disableSubagents` is enabled; existing model jobs then run inline. To switch a job from subagent back to inline mode, remove and re-add it without `model` (no in-place clearing) |
 | `notify` | boolean | no | Subagent-only. If `true`, the parent agent is woken to react to the subagent's result. Default `false` (result shown in chat, parent not interrupted). No-op for inline (no-model) jobs — the prompt itself already wakes the parent. Recommended only for low-frequency jobs |
 | `extensions` | boolean or string[] | no | Subagent-only. If `true`, loads all registered extensions; an array of package names loads only those. Unset or empty array = none (default). Enabling extensions also grants the subagent the full builtin toolset (not just the default read/write/bash set) — required for extension-provided tools to activate. No-op for inline (no-model) jobs |
 | `skills` | boolean or string[] | no | Subagent-only. If `true`, loads all skills; an array of skill names loads only those. Unset or empty array = none (default). No-op for inline (no-model) jobs |
 | `maxRuns` | positive integer | no | Optional cap on total executions. Once `runCount` reaches this value the job disables itself automatically |
-| `scope` | `session` \| `workdir` | no | `session` binds the job to this pi session; `workdir` shares it across every pi session in this cwd. Defaults to the `defaultJobScope` setting (`session`). Passing `singleton: true` with `scope: "session"` is rejected |
-| `singleton` | boolean | no | Workdir non-idle jobs only. When `true`, sessions race through per-occurrence claim files so each due time fires once across every pi session; when omitted/false, every session fires it (duplicates). `idle` jobs cannot be singleton. Defaults to the `defaultSingleton` setting |
+| `scope` | `session` \| `workdir` | no | `session` binds the job to this pi session; `workdir` shares it across every pi session in this cwd. Defaults to the `defaultJobScope` setting (`session`). Passing `singleton: true` with `scope: "session"` is rejected; `singleton: true` promotes the defaulted scope to `workdir`. With `defaultSingleton` on, a new job with no explicit scope becomes a workdir singleton |
+| `singleton` | boolean | no | Workdir non-idle jobs only. Only `singleton: true` (or the `defaultSingleton` setting) enables claims; when omitted/false every session fires the job (duplicates). When `true`, sessions race through per-occurrence claim files so each due time fires once across every pi session. `idle` jobs cannot be singleton |
 | `singletonPreferTui` | boolean | no | Singleton jobs only. Default `true`: non-TUI sessions wait ~1.5s before claiming so an open TUI wins. Set `false` so all sessions claim immediately |
 
 ### Schedule Formats
@@ -173,7 +177,7 @@ The tool accepts multiple time formats:
 
 Times are displayed in local time with their UTC offset. Cron expressions fire in the timezone Node.js runs in. If times show `+00:00` or cron jobs fire in UTC inside a container, set the `TZ` environment variable explicitly (e.g. `-e TZ=America/Asuncion`).
 
-Shared workdir jobs coordinate across processes through claim files under `<agentDir>/schedule-prompts/claims/`, pruned after 7 days. The store is watched (`fs.watch` on the projects dir) so jobs added, updated, or removed by another pi session in the same project appear live. Store writes and run-count increments are serialized with a cross-process lock (`<store>.lock` directory).
+Shared workdir jobs with `singleton: true` coordinate across processes through claim files under `<agentDir>/schedule-prompts/claims/`, bucketed by UTC hour and pruned after 7 days. Non-TUI sessions wait briefly (~1.5s) before claiming so an open TUI can win when `singletonPreferTui` is enabled (default). The project's store directory is watched with `fs.watch` (50ms debounce): jobs added, updated, enabled/disabled, or removed by another omp session in the same project call `scheduler.syncFromStorage()`, which reschedules only jobs whose schedule signature changed. Writes and run-count increments are serialized by a cross-process directory lock (`<store>.lock`), and each write uses a unique temp file plus atomic rename so concurrent sessions cannot overwrite each other.
 
 **Cron format** (6 fields - **must include seconds**):
 
@@ -199,16 +203,16 @@ Shared workdir jobs coordinate across processes through claim files under `<agen
 
 **Storage:**
 
-- Job data: `<agentDir>/schedule-prompts/projects/<key>.json`, one file per project (atomic writes, auto-created). `<agentDir>` is omp's agent directory: `$PI_CODING_AGENT_DIR` if set, else `~/.omp/agent`, so each omp profile has its own jobs. `<key>` is the SHA-256 of the project's real path; the file's `cwd` field names the project.
+- Job data: `<agentDir>/schedule-prompts/projects/<key>.json`, one file per project (unique temp-file atomic writes under a cross-process lock, auto-created). `<agentDir>` is omp's agent directory: `$PI_CODING_AGENT_DIR` if set, else `~/.omp/agent`, so each omp profile has its own jobs. `<key>` is the SHA-256 of the project's real path; the file's `cwd` field names the project. The watcher in each session keeps live jobs in sync; the lock directory is `<store>.lock`.
 - Settings: two-layer config — `<agentDir>/schedule-prompts-settings.json` (global, hand-edited defaults) and `<cwd>/.omp/schedule-prompts-settings.json` (project, written by the UI). Project overrides global on load. The project file is read and written only when omp trusts the project.
 - Upgrading from pi-schedule-prompt 0.4.x: when omp trusts the project, its old `<cwd>/.pi/schedule-prompts.json` is merged into the new store once and left in place as a backup. While the project is untrusted it is not imported, and omp shows a warning; it is imported once you trust the project.
 - Trust follows omp's own decision (`ctx.isProjectTrusted()`). omp asks only when `.omp/` (or the legacy `.pi/`) contains one of its protected files (`settings.json`, `mcp.json`, `extensions`, …), so a project whose config dir holds only this extension's files is trusted automatically unless you saved "do not trust" for it with `/trust`. Review a cloned repo's `.pi/schedule-prompts.json` before opening omp there.
 
 **Job binding:**
 
-By default a job fires only in the session that created it — opening two omp sessions in the same directory won't double-fire schedules. To make a job fire in every omp session in this project on this profile (useful for hand-edited project-wide cron), remove its `session` field from the project's job file (see **Storage**; `cwd` in the file identifies the project).
+By default a job fires only in the session that created it (`scope: "session"`), so opening two omp sessions in the same directory will not double-fire it. A `scope: "workdir"` job is shared by every omp session in this project on this profile; removing the `session` field from the store has the same effect (see **Storage**; `cwd` identifies the project). Non-idle workdir jobs fire duplicate prompts in every session unless `singleton: true` (or `defaultSingleton` in settings) enables cross-process claim files. Workdir `idle` jobs are never singleton.
 
-Toggle the default for new jobs in `/schedule-prompt → Settings → Bind new jobs to session`. Flipping only affects future jobs.
+Toggle the default for new jobs in `/schedule-prompt → Settings → Bind new jobs to session`. Flipping only affects future jobs. Setting `disableSubagents: true` (or the Settings menu switch) makes existing `model` jobs run inline; `model` on add/update is rejected while it is on.
 
 **Heads up:** schedules only fire while an omp session is open in this directory; nothing is queued. A `daily 9am` cron only fires on days at least one omp is open at 9am.
 
@@ -220,7 +224,8 @@ Toggle the default for new jobs in `/schedule-prompt → Settings → Bind new j
 
 **Execution:**
 
-- Sends scheduled prompt as a user message to the omp agent (or runs it in a fresh omp session when `model` is set)
+- Sends scheduled prompt as a user message to the omp agent (or runs it in a fresh omp session when `model` is set and subagents are not disabled)
+- Skips duplicate inline ticks for the same job while its previous scheduled prompt is still pending or the chat is busy; other jobs continue normally
 - Displays custom message showing what was triggered
 - Updates job statistics after each run
 
@@ -229,7 +234,8 @@ Toggle the default for new jobs in `/schedule-prompt → Settings → Bind new j
 - **Infinite loop prevention**: Blocks scheduled jobs from creating more schedules
 - **Past timestamp detection**: Auto-disables jobs scheduled in the past
 - **Duplicate names**: Prevents name collisions
-- **Auto-cleanup**: Removes disabled jobs on exit
+- **Auto-cleanup**: Sweeps disabled jobs on session start/shutdown and every 60 seconds; failed disabled jobs keep their error for 15 minutes before removal. Explicit `cleanup`/`remove` still deletes them immediately
+- **Overlap coalescing**: Same-job inline ticks are skipped while one is pending, preventing queued duplicate prompts during long turns
 
 **Widget:**
 
@@ -331,14 +337,19 @@ omp -e ./src/index.ts
 ```
 src/
   types.ts          # CronJob, CronJobType, CronToolParams
-  storage.ts        # Job persistence (<agentDir>/schedule-prompts/projects/<key>.json)
+  storage.ts        # Job persistence (<agentDir>/schedule-prompts/projects/<key>.json), watcher, legacy import
+  storage-lock.ts   # Cross-process directory lock + unique temp-file atomic writes
+  claims.ts         # Per-occurrence cross-process singleton claim files
+  cleanup.ts        # Disabled/failed-job retention and sweep selection
   settings.ts       # Settings persistence (global + project, project overrides)
-  scheduler.ts      # Core scheduling engine with croner
+  scheduler.ts      # Core scheduling engine with croner, signature-aware sync, inline coalescing
   subagent.ts       # Lightweight in-process agent runner (per-task model)
   tool.ts           # schedule_prompt tool definition
   ui/
     cron-widget.ts  # Live status widget below editor
-  index.ts          # Extension entry point
+    jobs-view.ts    # Jobs overlay (scope/singleton toggles, cleanup)
+    add-flow.ts     # Add-job prompt series
+  index.ts          # Extension entry point, settings UI, cleanup sweeps, watcher wiring
 ```
 
 Tests live in `test/` and run with Bun (omp's runtime): `bun ./node_modules/vitest/vitest.mjs run`.
