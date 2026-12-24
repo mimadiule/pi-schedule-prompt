@@ -75,7 +75,7 @@ export async function runAddFlow(
   // configured default.
   const defaultIsSession = (settings.defaultJobScope ?? "session") === "session";
   const SCOPE_SESSION = "Bind to this session — only this pi fires it";
-  const SCOPE_SHARED = "Shared — every pi in this cwd fires it (accepts duplicate fires)";
+  const SCOPE_SHARED = "Shared — any pi in this cwd has it";
   const scopeChoice = await ctx.ui.select(
     "Scope",
     defaultIsSession ? [SCOPE_SESSION, SCOPE_SHARED] : [SCOPE_SHARED, SCOPE_SESSION],
@@ -83,8 +83,20 @@ export async function runAddFlow(
   if (!scopeChoice) return;
   const session = scopeChoice === SCOPE_SESSION ? mySessionId : undefined;
 
+  let singleton: boolean | undefined;
+  if (!session && jobType !== "idle") {
+    singleton = await ctx.ui.confirm(
+      "Singleton",
+      "Run each due time at most once across all pi sessions in this folder?\nNo = every session fires it (duplicates).",
+    );
+  }
+
   const human = CronScheduler.describeSchedule(jobType, schedule);
-  const scopeLabel = session ? "session-bound" : "shared (any pi here)";
+  const scopeLabel = session
+    ? "session-bound"
+    : singleton
+      ? "shared (singleton — once per due time)"
+      : "shared (duplicates allowed)";
   const confirmed = await ctx.ui.confirm(
     "Confirm",
     `Save "${name}"?\nSchedule: ${human}\nScope: ${scopeLabel}\nPrompt: ${prompt}`,
@@ -102,6 +114,7 @@ export async function runAddFlow(
     createdAt: new Date().toISOString(),
     runCount: 0,
     session,
+    singleton,
   };
 
   storage.addJob(job);

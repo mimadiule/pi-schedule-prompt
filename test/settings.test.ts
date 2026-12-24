@@ -145,3 +145,68 @@ describe("ScheduleSettings — agent dir and project trust", () => {
     ).toEqual({ defaultJobScope: "workdir" });
   });
 });
+
+describe("ScheduleSettings — new booleans sanitize", () => {
+  let cwd: string;
+
+  beforeEach(() => {
+    cwd = mkdtempSync(join(tmpdir(), "pi-schedule-settings-"));
+    mkdirSync(join(cwd, ".omp"), { recursive: true });
+  });
+
+  afterEach(() => {
+    rmSync(cwd, { recursive: true, force: true });
+  });
+
+  function writeProjectSettings(raw: unknown) {
+    writeFileSync(
+      join(cwd, ".omp", "schedule-prompts-settings.json"),
+      JSON.stringify(raw),
+      "utf-8",
+    );
+  }
+
+  it("accepts disableSubagents: true and false", () => {
+    writeProjectSettings({ disableSubagents: true });
+    expect(loadSettings(cwd, true).disableSubagents).toBe(true);
+    writeProjectSettings({ disableSubagents: false });
+    expect(loadSettings(cwd, true).disableSubagents).toBe(false);
+  });
+
+  it("accepts defaultSingleton and defaultSingletonPreferTui booleans", () => {
+    writeProjectSettings({ defaultSingleton: true, defaultSingletonPreferTui: false });
+    expect(loadSettings(cwd, true)).toMatchObject({
+      defaultSingleton: true,
+      defaultSingletonPreferTui: false,
+    });
+  });
+
+  it("drops non-boolean values for the new flags", () => {
+    writeProjectSettings({
+      disableSubagents: "yes",
+      defaultSingleton: 1,
+      defaultSingletonPreferTui: null,
+    });
+    const s = loadSettings(cwd, true);
+    expect("disableSubagents" in s).toBe(false);
+    expect("defaultSingleton" in s).toBe(false);
+    expect("defaultSingletonPreferTui" in s).toBe(false);
+  });
+
+  it("preserves the new flags alongside the existing settings", () => {
+    writeProjectSettings({
+      widgetVisible: false,
+      defaultJobScope: "workdir",
+      disableSubagents: true,
+      defaultSingleton: true,
+      defaultSingletonPreferTui: true,
+    });
+    expect(loadSettings(cwd, true)).toEqual({
+      widgetVisible: false,
+      defaultJobScope: "workdir",
+      disableSubagents: true,
+      defaultSingleton: true,
+      defaultSingletonPreferTui: true,
+    });
+  });
+});

@@ -161,3 +161,69 @@ describe("CronStorage — per-project store in the agent dir", () => {
     expect(storage.getAllJobs()).toEqual([]);
   });
 });
+
+describe("CronStorage — watch", () => {
+  let root: string;
+  let agentDir: string;
+  let projectA: string;
+  let projectB: string;
+  let previousAgentDir: string | undefined;
+
+  beforeEach(() => {
+    previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+    root = realpathSync(mkdtempSync(join(tmpdir(), "pi-schedule-watch-")));
+    agentDir = join(root, "agent");
+    projectA = join(root, "a");
+    projectB = join(root, "b");
+    mkdirSync(projectA);
+    mkdirSync(projectB);
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+  });
+
+  afterEach(() => {
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it("notifies when its store file changes (including by another instance)", async () => {
+    const storage = new CronStorage(projectA);
+    let calls = 0;
+    const stop = storage.watch(() => calls++);
+    try {
+      new CronStorage(projectA).addJob(exampleJob());
+      await vi.waitFor(() => expect(calls).toBeGreaterThan(0), { timeout: 3000 });
+    } finally {
+      stop();
+    }
+  });
+
+  it("ignores changes to another project's store file in the same directory", async () => {
+    const storage = new CronStorage(projectA);
+    let calls = 0;
+    const stop = storage.watch(() => calls++);
+    try {
+      new CronStorage(projectB).addJob(exampleJob({ name: "other" }));
+      new CronStorage(projectA).addJob(exampleJob());
+      await vi.waitFor(() => expect(calls).toBe(1), { timeout: 3000 });
+    } finally {
+      stop();
+    }
+  });
+
+  it("stop() silences further notifications while another watcher still sees events", async () => {
+    const storage = new CronStorage(projectA);
+    let stoppedCalls = 0;
+    let liveCalls = 0;
+    const stopStopped = storage.watch(() => stoppedCalls++);
+    const stopLive = storage.watch(() => liveCalls++);
+    stopStopped();
+    try {
+      storage.addJob(exampleJob());
+      await vi.waitFor(() => expect(liveCalls).toBeGreaterThan(0), { timeout: 3000 });
+      expect(stoppedCalls).toBe(0);
+    } finally {
+      stopLive();
+    }
+  });
+});

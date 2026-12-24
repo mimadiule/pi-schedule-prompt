@@ -10,6 +10,7 @@
  */
 
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import { FAILED_JOB_SWEEP_INTERVAL_MS, sweepExpiredFailedJobs } from "./cleanup.js";
 import { CronScheduler } from "./scheduler.js";
 import { loadSettings, type ScheduleSettings, saveSettings } from "./settings.js";
 import { CronStorage } from "./storage.js";
@@ -44,6 +45,8 @@ export default async function (pi: ExtensionAPI) {
   let storage: CronStorage;
   let scheduler: CronScheduler;
   let widget: CronWidget;
+  let stopStorageWatch: (() => void) | undefined;
+  let sweepTimer: ReturnType<typeof setInterval> | undefined;
   // Subagent teardowns still running, from every scheduler this extension has
   // created. pi (>=1.5) always emits session_shutdown before replacing a
   // session, but initializeSession also tears down defensively when a
@@ -108,6 +111,7 @@ export default async function (pi: ExtensionAPI) {
     () => storage,
     () => scheduler,
     () => settings.defaultJobScope ?? "session",
+    () => settings,
   );
   pi.registerTool(tool);
 
@@ -136,10 +140,29 @@ export default async function (pi: ExtensionAPI) {
         "warning",
       );
     }
-    scheduler = new CronScheduler(storage, pi, ctx);
+    // The tool holds `settings` by reference; the scheduler reads it through a
+    // getter so subagent toggles apply without re-registering anything.
+    scheduler = new CronScheduler(storage, pi, ctx, () => settings);
     widget = new CronWidget(storage, scheduler, pi, isWidgetVisible, ctx.sessionManager.getSessionId());
 
     scheduler.start();
+    // Sweep disabled jobs (failed ones only after their 15-minute retention
+    // window) while the session runs, without waiting for restart.
+    if (sweepTimer) clearInterval(sweepTimer);
+    sweepTimer = setInterval(() => autoCleanupDisabledJobs(ctx), FAILED_JOB_SWEEP_INTERVAL_MS);
+    sweepTimer.unref?.();
+    try {
+      stopStorageWatch = storage.watch(
+        () => scheduler.syncFromStorage(),
+        (error) =>
+          ctx.ui?.notify?.(
+            `Scheduled prompts: failed to watch the job store (${error instanceof Error ? error.message : String(error)}); changes from other sessions won't apply live.`,
+            "warning",
+          ),
+      );
+    } catch {
+      // watch() reports its own failure via onError; nothing else to do.
+    }
 
     // Show widget
     if (isWidgetVisible()) {
@@ -148,6 +171,14 @@ export default async function (pi: ExtensionAPI) {
   };
 
   const cleanupSession = (ctx: any): void => {
+    if (sweepTimer) {
+      clearInterval(sweepTimer);
+      sweepTimer = undefined;
+    }
+    if (stopStorageWatch) {
+      stopStorageWatch();
+      stopStorageWatch = undefined;
+    }
     // Stop scheduler (timers clear synchronously; subagent teardown settles later)
     if (scheduler) {
       const stopped = scheduler.stop();
@@ -164,17 +195,16 @@ export default async function (pi: ExtensionAPI) {
 
   const autoCleanupDisabledJobs = (ctx: any) => {
     // Only sweep our own (or unbound) disabled jobs — never another session's.
+    // Failed jobs stay for their 15-minute retention window, then are swept.
     if (!storage) return;
     const mySessionId = ctx.sessionManager.getSessionId();
-    const disabledJobs = storage
-      .getAllJobs()
-      .filter((j) => !j.enabled && CronScheduler.isLoadedFor(j, mySessionId));
-
-    if (disabledJobs.length > 0) {
-      console.log(`Auto-cleanup: removing ${disabledJobs.length} disabled job(s)`);
-      for (const job of disabledJobs) {
-        storage.removeJob(job.id);
-      }
+    const removed = sweepExpiredFailedJobs(
+      storage,
+      scheduler ?? { removeJob: () => {} },
+      mySessionId,
+    );
+    if (removed.length > 0) {
+      console.log(`Auto-cleanup: removed ${removed.length} disabled job(s)`);
     }
   };
 
@@ -270,9 +300,11 @@ export default async function (pi: ExtensionAPI) {
           while (true) {
             const widgetState = isWidgetVisible() ? "shown" : "hidden";
             const bound = (settings.defaultJobScope ?? "session") === "session";
+            const subagentsDisabled = settings.disableSubagents === true;
             const choice = await ctx.ui.select("Settings", [
               `Widget visibility: ${widgetState}`,
               `Bind new jobs to session: ${bound ? "yes" : "no"}`,
+              `Disable subagent runs (all jobs inline): ${subagentsDisabled ? "yes" : "no"}`,
               "Back",
             ]);
             if (!choice || choice === "Back") return;
@@ -284,6 +316,19 @@ export default async function (pi: ExtensionAPI) {
               if (!persisted) {
                 ctx.ui.notify(
                   `Widget ${next ? "shown" : "hidden"} (session only; ${notPersistedReason()})`,
+                  "warning",
+                );
+              }
+            } else if (choice.startsWith("Disable subagent runs")) {
+              const next = !subagentsDisabled;
+              settings = { ...settings, disableSubagents: next };
+              // Jobs whose run mode (subagent vs inline) changed need their
+              // timers re-armed so idle/interval scheduling matches the mode.
+              scheduler.syncFromStorage();
+              const persisted = saveSettings(ctx.cwd, { disableSubagents: next }, projectTrusted);
+              if (!persisted) {
+                ctx.ui.notify(
+                  `Disable subagent runs: ${next ? "yes" : "no"} (session only; ${notPersistedReason()})`,
                   "warning",
                 );
               }

@@ -140,13 +140,23 @@ export class JobsView {
       return;
     }
     if (matchesKey(data, "s")) {
-      // Toggle this job's binding: session-bound ↔ shared. Other pi sessions
-      // already running in this cwd won't see the change until they restart;
-      // their in-memory schedulers are stale until session_start.
+      // Toggle this job's binding: session-bound ↔ shared. Live sessions in
+      // this cwd pick the change up through the store watcher.
       if (this.isSelectionForeign()) return;
       const session = sel.session ? undefined : this.mySessionId;
-      this.storage.updateJob(sel.id, { session });
-      this.scheduler.updateJob(sel.id, { ...sel, session });
+      const singleton = session === undefined && sel.type !== "idle" ? true : undefined;
+      this.storage.updateJob(sel.id, { session, singleton });
+      this.scheduler.updateJob(sel.id, { ...sel, session, singleton });
+      this.refresh();
+      return;
+    }
+    if (matchesKey(data, "g")) {
+      // Toggle singleton for shared non-idle jobs (at most one session fires
+      // each due time) vs duplicate fires allowed.
+      if (this.isSelectionForeign() || sel.session || sel.type === "idle") return;
+      const singleton = !(sel.singleton ?? true);
+      this.storage.updateJob(sel.id, { singleton });
+      this.scheduler.updateJob(sel.id, { ...sel, singleton });
       this.refresh();
       return;
     }
@@ -183,7 +193,7 @@ export class JobsView {
       lines.push(` ${this.theme.fg("accent", this.theme.bold("Jobs"))}  —  a add   q quit`);
     } else {
       lines.push(
-        ` ${this.theme.fg("accent", this.theme.bold("Jobs"))}  —  ↑↓ select   a add   t toggle   s scope   x remove   c cleanup   q quit`,
+        ` ${this.theme.fg("accent", this.theme.bold("Jobs"))}  —  ↑↓ select   a add   t toggle   s scope   g singleton   x remove   c cleanup   q quit`,
       );
     }
     lines.push(rule);
@@ -214,6 +224,10 @@ export class JobsView {
       const next = !this.isSelectionForeign() ? this.scheduler.getNextRun(sel.id) : null;
       const meta = [
         `Type: ${sel.type}`,
+        sel.session ? "session-bound" : null,
+        !sel.session && sel.type !== "idle"
+          ? `Singleton: ${(sel.singleton ?? true) ? "on" : "off"}`
+          : null,
         next ? `Next: ${formatLocal(next)}` : null,
         sel.lastRun ? `Last: ${formatLocal(sel.lastRun)}` : null,
         `Runs: ${sel.runCount}`,
@@ -256,7 +270,13 @@ export class JobsView {
       SCHED_W,
     ).padEnd(SCHED_W);
     const prompt = truncate(job.prompt, PROMPT_W).padEnd(PROMPT_W);
-    const tag = !job.session && !isForeign ? this.theme.fg("dim", " [shared]") : "";
+    const tag =
+      !job.session && !isForeign
+        ? this.theme.fg(
+            "dim",
+            job.type === "idle" ? " [shared]" : (job.singleton ?? true) ? " [singleton]" : " [shared]",
+          )
+        : "";
 
     return ` ${indicator} ${icon} ${name}  ${sched}  ${prompt}${tag}`;
   }

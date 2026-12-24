@@ -1,8 +1,9 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { getAgentDir } from "@oh-my-pi/pi-coding-agent";
 import { CONFIG_DIR_NAME } from "@oh-my-pi/pi-utils";
+import { withStoreLock } from "./storage-lock.js";
 import type { CronJob, CronStore } from "./types.js";
 
 const LEGACY_FILE = "schedule-prompts.json";
@@ -40,6 +41,7 @@ export type LegacyMigration = "none" | "migrated" | "untrusted" | "failed";
 export class CronStorage {
   private readonly storePath: string;
   private readonly storeDir: string;
+  private readonly lockDir: string;
   private readonly projectPath: string;
   private readonly legacyStorePath: string;
 
@@ -47,6 +49,7 @@ export class CronStorage {
     this.projectPath = canonicalProjectPath(cwd);
     this.storeDir = path.join(getAgentDir(), "schedule-prompts", "projects");
     this.storePath = path.join(this.storeDir, `${projectKey(cwd)}.json`);
+    this.lockDir = `${this.storePath}.lock`;
     this.legacyStorePath = path.join(cwd, CONFIG_DIR_NAME, LEGACY_FILE);
   }
 
@@ -62,27 +65,30 @@ export class CronStorage {
    */
   migrateLegacy(trusted: boolean): LegacyMigration {
     if (!fs.existsSync(this.legacyStorePath)) return "none";
+    // Refuse before creating the lock directory, so an untrusted project
+    // leaves no trace in the agent dir.
+    if (!trusted) return "untrusted";
     try {
-      let current: CronStore = { jobs: [], version: 1 };
-      if (fs.existsSync(this.storePath)) {
-        // Parse directly rather than via load(): a corrupt store must fail the
-        // import, not be overwritten with the legacy jobs.
-        current = JSON.parse(fs.readFileSync(this.storePath, "utf-8")) as CronStore;
-        if (current.legacyImported) return "none";
-      }
-      if (!trusted) return "untrusted";
-
-      const legacy = JSON.parse(fs.readFileSync(this.legacyStorePath, "utf-8")) as Partial<CronStore>;
-      if (!Array.isArray(legacy.jobs)) throw new Error("missing jobs array");
-      const known = new Set(current.jobs.map((j) => j.id));
-      const imported = legacy.jobs.filter((j) => !known.has(j.id));
-      this.save({
-        ...current,
-        version: current.version ?? legacy.version ?? 1,
-        jobs: [...current.jobs, ...imported],
-        legacyImported: true,
+      return withStoreLock(this.lockDir, () => {
+        let current: CronStore = { jobs: [], version: 1 };
+        if (fs.existsSync(this.storePath)) {
+          // Parse directly rather than via load(): a corrupt store must fail the
+          // import, not be overwritten with the legacy jobs.
+          current = JSON.parse(fs.readFileSync(this.storePath, "utf-8")) as CronStore;
+          if (current.legacyImported) return "none";
+        }
+        const legacy = JSON.parse(fs.readFileSync(this.legacyStorePath, "utf-8")) as Partial<CronStore>;
+        if (!Array.isArray(legacy.jobs)) throw new Error("missing jobs array");
+        const known = new Set(current.jobs.map((j) => j.id));
+        const imported = legacy.jobs.filter((j) => !known.has(j.id));
+        this.saveUnlocked({
+          ...current,
+          version: current.version ?? legacy.version ?? 1,
+          jobs: [...current.jobs, ...imported],
+          legacyImported: true,
+        });
+        return "migrated";
       });
-      return "migrated";
     } catch (error) {
       console.error(`Failed to migrate legacy scheduled prompts from ${this.legacyStorePath}:`, error);
       return "failed";
@@ -108,15 +114,20 @@ export class CronStorage {
   }
 
   /**
-   * Save scheduled prompts to disk
+   * Save scheduled prompts to disk (read-modify-write callers must hold the
+   * lock; direct callers go through the locked `save`).
    */
   save(store: CronStore): void {
+    withStoreLock(this.lockDir, () => this.saveUnlocked(store));
+  }
+
+  private saveUnlocked(store: CronStore): void {
+    // Write atomically using a per-writer temp file: a fixed temp path would
+    // let two processes overwrite/rename each other's half-written snapshot.
+    // `cwd` goes first so a hand-editor sees which project the file belongs to.
+    const tempPath = `${this.storePath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
     try {
       fs.mkdirSync(this.storeDir, { recursive: true });
-
-      // Write atomically using temp file. `cwd` goes first so a hand-editor
-      // sees which project the file belongs to.
-      const tempPath = `${this.storePath}.tmp`;
       const data: CronStore = {
         cwd: this.projectPath,
         version: store.version,
@@ -126,6 +137,11 @@ export class CronStorage {
       fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), "utf-8");
       fs.renameSync(tempPath, this.storePath);
     } catch (error) {
+      try {
+        fs.unlinkSync(tempPath);
+      } catch {
+        // Temp file may not exist if the failure was before the write.
+      }
       console.error("Failed to save scheduled prompts:", error);
       throw error;
     }
@@ -143,39 +159,99 @@ export class CronStorage {
    * Add a new job
    */
   addJob(job: CronJob): void {
-    const store = this.load();
-    store.jobs.push(job);
-    this.save(store);
+    withStoreLock(this.lockDir, () => {
+      const store = this.load();
+      store.jobs.push(job);
+      this.saveUnlocked(store);
+    });
   }
 
   /**
    * Remove a job by ID
    */
   removeJob(id: string): boolean {
-    const store = this.load();
-    const initialLength = store.jobs.length;
-    store.jobs = store.jobs.filter((j) => j.id !== id);
+    return withStoreLock(this.lockDir, () => {
+      const store = this.load();
+      const initialLength = store.jobs.length;
+      store.jobs = store.jobs.filter((j) => j.id !== id);
 
-    if (store.jobs.length < initialLength) {
-      this.save(store);
-      return true;
-    }
-    return false;
+      if (store.jobs.length < initialLength) {
+        this.saveUnlocked(store);
+        return true;
+      }
+      return false;
+    });
   }
 
   /**
    * Update a job by ID
    */
   updateJob(id: string, partial: Partial<CronJob>): boolean {
-    const store = this.load();
-    const job = store.jobs.find((j) => j.id === id);
+    return withStoreLock(this.lockDir, () => {
+      const store = this.load();
+      const job = store.jobs.find((j) => j.id === id);
 
-    if (job) {
-      Object.assign(job, partial);
-      this.save(store);
-      return true;
+      if (job) {
+        Object.assign(job, partial);
+        this.saveUnlocked(store);
+        return true;
+      }
+      return false;
+    });
+  }
+
+  /**
+   * Atomically increment a job's `runCount` (and optionally set `nextRun`).
+   * Reads the count under the store lock, so two sessions firing the same
+   * shared job cannot lose an increment. Returns the updated job, or undefined
+   * when the job no longer exists.
+   */
+  incrementRunCount(id: string, nextRun?: string): CronJob | undefined {
+    return withStoreLock(this.lockDir, () => {
+      const store = this.load();
+      const job = store.jobs.find((j) => j.id === id);
+      if (!job) return undefined;
+      job.runCount = (job.runCount ?? 0) + 1;
+      if (nextRun !== undefined) job.nextRun = nextRun;
+      this.saveUnlocked(store);
+      return job;
+    });
+  }
+
+  /**
+   * Watch this store file for external changes (another pi process, a hand
+   * edit). `onChange` is debounced so an atomic rename shows up once. Returns
+   * a stop function.
+   */
+  watch(onChange: () => void, onError?: (error: unknown) => void): () => void {
+    const base = path.basename(this.storePath);
+    let stopped = false;
+    let debounce: NodeJS.Timeout | undefined;
+    let watcher: fs.FSWatcher;
+    try {
+      fs.mkdirSync(this.storeDir, { recursive: true });
+      watcher = fs.watch(this.storeDir, (_event, filename) => {
+        if (stopped) return;
+        if (filename && filename.toString() !== base) return;
+        if (debounce) clearTimeout(debounce);
+        debounce = setTimeout(() => {
+          debounce = undefined;
+          if (!stopped) onChange();
+        }, 50);
+        debounce.unref?.();
+      });
+    } catch (error) {
+      onError?.(error);
+      return () => {};
     }
-    return false;
+    watcher.on("error", (error) => {
+      if (!stopped) onError?.(error);
+    });
+    return () => {
+      stopped = true;
+      clearTimeout(debounce);
+      watcher.close();
+    };
   }
 
   /**

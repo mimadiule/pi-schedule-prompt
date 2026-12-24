@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import type { ScheduleSettings } from "../src/settings.js";
 import { createCronTool } from "../src/tool.js";
 
 vi.mock("@oh-my-pi/pi-coding-agent", () => ({
@@ -59,6 +60,7 @@ function makeCtx(sessionId = "test-session") {
 function buildTool(
   seedJobs: CronJob[] = [],
   getDefaultScope: () => "session" | "workdir" = () => "session",
+  getSettings: () => ScheduleSettings = () => ({}),
 ) {
   const storage = makeStorage(seedJobs);
   const scheduler = makeScheduler();
@@ -66,6 +68,7 @@ function buildTool(
     () => storage,
     () => scheduler,
     getDefaultScope,
+    getSettings,
   );
   return { tool, storage };
 }
@@ -544,3 +547,322 @@ describe("schedule_prompt — update rename", () => {
     expect(result.details.error).toBeUndefined();
   });
 });
+
+describe("schedule_prompt — disableSubagents (#31)", () => {
+  it("rejects add with model when subagents are disabled", async () => {
+    const { tool, storage } = buildTool([], () => "session", () => ({ disableSubagents: true }));
+    const result = await tool.execute(
+      "call",
+      { action: "add", schedule: "+10s", type: "once", prompt: "test", model: "haiku" } as any,
+      undefined,
+      undefined,
+      makeCtx(),
+    );
+    expect(result.details?.error).toMatch(/Subagents are disabled/);
+    expect(storage.getAllJobs()).toEqual([]);
+  });
+
+  it("still accepts inline add (no model) when subagents are disabled", async () => {
+    const { tool, storage } = buildTool([], () => "session", () => ({ disableSubagents: true }));
+    const result = await tool.execute(
+      "call",
+      { action: "add", schedule: "+10s", type: "once", prompt: "test" } as any,
+      undefined,
+      undefined,
+      makeCtx(),
+    );
+    expect(result.details?.error).toBeUndefined();
+    expect(storage.getAllJobs()).toHaveLength(1);
+  });
+
+  it("rejects update that sets model when subagents are disabled", async () => {
+    const { tool, storage } = buildTool(
+      [exampleJob({ id: "j1" })],
+      () => "session",
+      () => ({ disableSubagents: true }),
+    );
+    const result = await tool.execute(
+      "call",
+      { action: "update", jobId: "j1", model: "haiku" } as any,
+      undefined,
+      undefined,
+      makeCtx(),
+    );
+    expect(result.details?.error).toMatch(/Subagents are disabled/);
+    expect(storage.getJob("j1").model).toBeUndefined();
+  });
+
+  it("allows prompt-only update when subagents are disabled", async () => {
+    const { tool, storage } = buildTool(
+      [exampleJob({ id: "j1" })],
+      () => "session",
+      () => ({ disableSubagents: true }),
+    );
+    const result = await tool.execute(
+      "call",
+      { action: "update", jobId: "j1", prompt: "changed" } as any,
+      undefined,
+      undefined,
+      makeCtx(),
+    );
+    expect(result.details?.error).toBeUndefined();
+    expect(storage.getJob("j1").prompt).toBe("changed");
+  });
+
+  it("accepts model when disableSubagents is false or unset", async () => {
+    const { tool } = buildTool([], () => "session", () => ({ disableSubagents: false }));
+    const result = await tool.execute(
+      "call",
+      { action: "add", schedule: "+10s", type: "once", prompt: "test", model: "haiku" } as any,
+      undefined,
+      undefined,
+      makeCtx(),
+    );
+    expect(result.details?.error).toBeUndefined();
+    expect(result.details?.jobs?.[0].model).toBe("haiku");
+  });
+});
+
+describe("schedule_prompt — scope and singleton (#29 phase 3)", () => {
+  it("add singleton forces workdir scope even when default scope is session", async () => {
+    const { tool, storage } = buildTool([], () => "session");
+    const result = await tool.execute(
+      "call",
+      { action: "add", schedule: "+10s", type: "once", prompt: "hi", singleton: true } as any,
+      undefined,
+      undefined,
+      makeCtx("session-A"),
+    );
+    expect(result.details?.error).toBeUndefined();
+    const job = storage.getJob(result.details.jobs[0].id);
+    expect(job.singleton).toBe(true);
+    expect(job.session).toBeUndefined();
+  });
+
+  it("add singleton with explicit scope='workdir' is accepted", async () => {
+    const { tool, storage } = buildTool();
+    const result = await tool.execute(
+      "call",
+      { action: "add", schedule: "+10s", type: "once", prompt: "hi", scope: "workdir", singleton: true } as any,
+      undefined,
+      undefined,
+      makeCtx("session-A"),
+    );
+    expect(result.details?.error).toBeUndefined();
+    const job = storage.getJob(result.details.jobs[0].id);
+    expect(job.singleton).toBe(true);
+    expect(job.session).toBeUndefined();
+  });
+
+  it("add singleton with explicit scope='session' is rejected", async () => {
+    const { tool, storage } = buildTool();
+    const result = await tool.execute(
+      "call",
+      { action: "add", schedule: "+10s", type: "once", prompt: "hi", scope: "session", singleton: true } as any,
+      undefined,
+      undefined,
+      makeCtx("session-A"),
+    );
+    expect(result.details?.error).toMatch(/workdir/);
+    expect(storage.getAllJobs()).toEqual([]);
+  });
+
+  it("add singleton rejects idle jobs", async () => {
+    const { tool, storage } = buildTool();
+    const result = await tool.execute(
+      "call",
+      { action: "add", schedule: "10m", type: "idle", prompt: "hi", scope: "workdir", singleton: true } as any,
+      undefined,
+      undefined,
+      makeCtx("session-A"),
+    );
+    expect(result.details?.error).toMatch(/idle/i);
+    expect(storage.getAllJobs()).toEqual([]);
+  });
+
+  it("add singletonPreferTui without singleton is rejected", async () => {
+    const { tool, storage } = buildTool();
+    const result = await tool.execute(
+      "call",
+      { action: "add", schedule: "+10s", type: "once", prompt: "hi", scope: "workdir", singletonPreferTui: true } as any,
+      undefined,
+      undefined,
+      makeCtx("session-A"),
+    );
+    expect(result.details?.error).toMatch(/singletonPreferTui/);
+    expect(storage.getAllJobs()).toEqual([]);
+  });
+
+  it("add singletonPreferTui is stored on a singleton job", async () => {
+    const { tool, storage } = buildTool();
+    const result = await tool.execute(
+      "call",
+      {
+        action: "add",
+        schedule: "+10s",
+        type: "once",
+        prompt: "hi",
+        scope: "workdir",
+        singleton: true,
+        singletonPreferTui: false,
+      } as any,
+      undefined,
+      undefined,
+      makeCtx("session-A"),
+    );
+    expect(result.details?.error).toBeUndefined();
+    expect(storage.getJob(result.details.jobs[0].id).singletonPreferTui).toBe(false);
+  });
+
+  it("add applies defaultSingleton=true from settings with default scope workdir", async () => {
+    const { tool, storage } = buildTool([], () => "workdir", () => ({ defaultSingleton: true }));
+    const result = await tool.execute(
+      "call",
+      { action: "add", schedule: "+10s", type: "once", prompt: "hi" } as any,
+      undefined,
+      undefined,
+      makeCtx("session-A"),
+    );
+    expect(result.details?.error).toBeUndefined();
+    const job = storage.getJob(result.details.jobs[0].id);
+    expect(job.singleton).toBe(true);
+    expect(job.session).toBeUndefined();
+  });
+
+  it("add explicit singleton=false overrides defaultSingleton=true", async () => {
+    const { tool, storage } = buildTool([], () => "workdir", () => ({ defaultSingleton: true }));
+    const result = await tool.execute(
+      "call",
+      { action: "add", schedule: "+10s", type: "once", prompt: "hi", singleton: false } as any,
+      undefined,
+      undefined,
+      makeCtx("session-A"),
+    );
+    expect(result.details?.error).toBeUndefined();
+    expect(storage.getJob(result.details.jobs[0].id).singleton).toBeUndefined();
+  });
+
+  it("add explicit scope='workdir' overrides defaultJobScope='session'", async () => {
+    const { tool, storage } = buildTool([], () => "session");
+    const result = await tool.execute(
+      "call",
+      { action: "add", schedule: "+10s", type: "once", prompt: "hi", scope: "workdir" } as any,
+      undefined,
+      undefined,
+      makeCtx("session-A"),
+    );
+    expect(result.details?.error).toBeUndefined();
+    expect(storage.getJob(result.details.jobs[0].id).session).toBeUndefined();
+  });
+
+  it("add explicit scope='session' overrides defaultJobScope='workdir'", async () => {
+    const { tool, storage } = buildTool([], () => "workdir");
+    const result = await tool.execute(
+      "call",
+      { action: "add", schedule: "+10s", type: "once", prompt: "hi", scope: "session" } as any,
+      undefined,
+      undefined,
+      makeCtx("session-A"),
+    );
+    expect(result.details?.error).toBeUndefined();
+    expect(storage.getJob(result.details.jobs[0].id).session).toBe("session-A");
+  });
+
+  it("add defaultSingleton=true with default scope session still yields a workdir singleton", async () => {
+    const { tool, storage } = buildTool([], () => "session", () => ({ defaultSingleton: true }));
+    const result = await tool.execute(
+      "call",
+      { action: "add", schedule: "+10s", type: "once", prompt: "hi" } as any,
+      undefined,
+      undefined,
+      makeCtx("session-A"),
+    );
+    expect(result.details?.error).toBeUndefined();
+    const job = storage.getJob(result.details.jobs[0].id);
+    expect(job.singleton).toBe(true);
+    expect(job.session).toBeUndefined();
+  });
+
+  it("update rejects enabling singleton on a session-bound job without switching scope", async () => {
+    const { tool, storage } = buildTool([exampleJob({ id: "j1", session: "session-A" })]);
+    const result = await tool.execute(
+      "call",
+      { action: "update", jobId: "j1", singleton: true } as any,
+      undefined,
+      undefined,
+      makeCtx("session-A"),
+    );
+    expect(result.details?.error).toMatch(/workdir/);
+    expect(storage.getJob("j1").singleton).toBeUndefined();
+  });
+
+  it("update enables singleton and clears session when scope='workdir' is given", async () => {
+    const { tool, storage } = buildTool([exampleJob({ id: "j1", session: "session-A" })]);
+    const result = await tool.execute(
+      "call",
+      { action: "update", jobId: "j1", scope: "workdir", singleton: true } as any,
+      undefined,
+      undefined,
+      makeCtx("session-A"),
+    );
+    expect(result.details?.error).toBeUndefined();
+    const job = storage.getJob("j1");
+    expect(job.singleton).toBe(true);
+    expect(job.session).toBeUndefined();
+  });
+
+  it("update rejects switching singleton to scope='session' unless singleton is cleared", async () => {
+    const { tool, storage } = buildTool([exampleJob({ id: "j1", singleton: true })]);
+    const result = await tool.execute(
+      "call",
+      { action: "update", jobId: "j1", scope: "session" } as any,
+      undefined,
+      undefined,
+      makeCtx("session-A"),
+    );
+    expect(result.details?.error).toMatch(/workdir/);
+    expect(storage.getJob("j1").session).toBeUndefined();
+  });
+
+  it("update clears singleton and binds session when both given", async () => {
+    const { tool, storage } = buildTool([exampleJob({ id: "j1", singleton: true })]);
+    const result = await tool.execute(
+      "call",
+      { action: "update", jobId: "j1", scope: "session", singleton: false } as any,
+      undefined,
+      undefined,
+      makeCtx("session-A"),
+    );
+    expect(result.details?.error).toBeUndefined();
+    const job = storage.getJob("j1");
+    expect(job.session).toBe("session-A");
+    expect(job.singleton).toBeUndefined();
+  });
+
+  it("update rejects singleton on idle jobs", async () => {
+    const { tool, storage } = buildTool([exampleJob({ id: "j1", type: "idle", schedule: "10m", intervalMs: 600_000 })]);
+    const result = await tool.execute(
+      "call",
+      { action: "update", jobId: "j1", scope: "workdir", singleton: true } as any,
+      undefined,
+      undefined,
+      makeCtx("session-A"),
+    );
+    expect(result.details?.error).toMatch(/idle/i);
+    expect(storage.getJob("j1").singleton).toBeUndefined();
+  });
+
+  it("list shows singleton scope", async () => {
+    const { tool } = buildTool([exampleJob({ id: "j1", singleton: true })]);
+    const result = await tool.execute(
+      "call",
+      { action: "list" } as any,
+      undefined,
+      undefined,
+      makeCtx("session-A"),
+    );
+    expect(result.content[0].text).toContain("singleton");
+  });
+});
+
+

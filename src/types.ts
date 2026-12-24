@@ -52,6 +52,13 @@ export interface CronJob {
   skills?: boolean | string[];
   /** Session id this job is bound to. When absent, every pi in the cwd loads it. */
   session?: string;
+  /**
+   * Shared workdir job only: exactly one pi session fires each occurrence,
+   * coordinated through claim files. Rejected for session-bound and idle jobs.
+   */
+  singleton?: boolean;
+  /** Singleton only. Default true: non-TUI sessions wait briefly so an open TUI can win. */
+  singletonPreferTui?: boolean;
 }
 
 /**
@@ -112,6 +119,15 @@ export const CronToolParams = type({
   ),
   "maxRuns?": type("number").describe(
     "Optional. Maximum number of total executions before the job disables itself (positive integer, e.g. 5 = fire 5 times then stop). Works with cron, interval and idle jobs.",
+  ),
+  "scope?": type("'session' | 'workdir'").describe(
+    "Job scope for add/update. 'session' binds the job to this pi session; 'workdir' shares it across every pi in this cwd. Defaults to the schedule-prompts defaultJobScope setting.",
+  ),
+  "singleton?": type("boolean").describe(
+    "Shared workdir jobs only. If true, exactly one pi session fires each occurrence (others skip it) via cross-process claim files. Rejected for 'session' scope and 'idle' jobs.",
+  ),
+  "singletonPreferTui?": type("boolean").describe(
+    "Only for singleton jobs. Default true: non-TUI sessions wait ~1.5s before claiming so an open TUI wins. Set false so all sessions claim immediately.",
   ),
 });
 

@@ -1,6 +1,6 @@
 {
   "name": "omp-heartbeat",
-  "version": "0.5.1",
+  "version": "0.5.1-mimi.2",
   "description": "Heartbeat prompt scheduling for omp: recurring, one-shot and idle agent prompts with optional background sessions",
   "author": "tintinweb",
   "license": "MIT",

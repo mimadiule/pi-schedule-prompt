@@ -1,5 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { Cron } from "croner";
+import { claimOccurrence, pruneClaims, tryClaim } from "./claims.js";
+import type { ScheduleSettings } from "./settings.js";
 import type { CronStorage } from "./storage.js";
 import { runSubagentOnce, type SubagentResult } from "./subagent.js";
 import type { CronChangeEvent, CronJob, CronJobType } from "./types.js";
@@ -25,6 +27,16 @@ const IDLE_RETRY_MS = 5_000;
  *  user's turn. Input another extension handles starts no run, and must not
  *  make a later scheduled run count as the user's. */
 const USER_TURN_START_WINDOW_MS = 5_000;
+
+/** How long a non-TUI session defers its singleton claim so an open TUI session can win. */
+export const SINGLETON_TUI_WAIT_MS = 1_500;
+
+/** How often the scheduler prunes old singleton claim files. */
+const CLAIM_PRUNE_INTERVAL_MS = 60 * 60 * 1000;
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
 
 /** Truncate `text` to `SUBAGENT_OUTPUT_SNIPPET_LENGTH`, appending an ellipsis if cut. */
 function snippet(text: string): string {
@@ -69,6 +81,11 @@ export class CronScheduler {
    *  in preflight, so without this a second idle job due in the same tick
    *  would send a concurrent prompt that pi rejects. */
   private inlineFireAt = 0;
+  /** Inline jobs with a prompt queued/running in the agent. A recurring job
+   *  must not enqueue another occurrence while its previous prompt is still
+   *  pending — long turns would otherwise stack follow-up copies that all
+   *  replay back-to-back on settle. */
+  private pendingInline = new Set<string>();
   private activeSubagents = new Set<AbortController>();
   /** Settles when each in-flight subagent run (including its session teardown) finishes. */
   private inflightSubagents = new Set<Promise<void>>();
@@ -77,11 +94,75 @@ export class CronScheduler {
   private readonly ctx: ExtensionContext;
   /** Session id the armed timers belong to; undefined until `start()`. */
   private sessionId: string | undefined;
+  /** Armed job snapshot per id, for signature-aware updates and store sync. */
+  private scheduled = new Map<string, CronJob>();
+  /** Non-TUI singleton claims waiting out the TUI preference window. */
+  private pendingClaims = new Map<
+    string,
+    { timer: NodeJS.Timeout; resolve: (proceed: boolean) => void }
+  >();
+  private claimPruneTimer: NodeJS.Timeout | undefined;
+  private readonly getSettings: () => ScheduleSettings;
 
-  constructor(storage: CronStorage, pi: ExtensionAPI, ctx: ExtensionContext) {
+  constructor(
+    storage: CronStorage,
+    pi: ExtensionAPI,
+    ctx: ExtensionContext,
+    getSettings: () => ScheduleSettings = () => ({}),
+  ) {
     this.storage = storage;
     this.pi = pi;
     this.ctx = ctx;
+    this.getSettings = getSettings;
+  }
+
+  private usesSubagent(job: CronJob): boolean {
+    return job.model !== undefined && !this.getSettings().disableSubagents;
+  }
+
+  /** Only shared workdir jobs explicitly marked singleton compete through claims. */
+  private isSingleton(job: CronJob): boolean {
+    return !job.session && job.type !== "idle" && job.singleton === true;
+  }
+
+  /** A shared workdir job that competes for occurrences through claim files. */
+  private usesSingleton(job: CronJob): boolean {
+    return this.isSingleton(job);
+  }
+
+  /** Fields that determine which timer is armed; other edits keep the timer. */
+  private scheduleSignature(job: CronJob): string {
+    return [
+      job.type,
+      job.schedule,
+      job.intervalMs ?? "",
+      job.enabled ? "1" : "0",
+      job.model ?? "",
+      job.session ?? "",
+      this.isSingleton(job) ? "1" : "0",
+      job.singletonPreferTui === false ? "0" : "1",
+      this.getSettings().disableSubagents ? "1" : "0",
+    ].join("|");
+  }
+
+  /**
+   * Route log output: warnings/errors go to the chat via `ui.notify` when a
+   * TUI is attached (console writes would corrupt it); otherwise console.
+   * Info is console-only — a per-tick toast would be noise.
+   */
+  private report(message: string, level: "info" | "warning" | "error" = "info"): void {
+    if (this.ctx.hasUI) {
+      if (level === "info") return;
+      try {
+        this.ctx.ui?.notify(message, level);
+      } catch {
+        // TUI is gone; never fall back into console while it owns the screen.
+      }
+      return;
+    }
+    if (level === "error") console.error(message);
+    else if (level === "warning") console.warn(message);
+    else console.log(message);
   }
 
   /**
@@ -95,6 +176,11 @@ export class CronScheduler {
   start(): void {
     const mySessionId = this.ctx.sessionManager.getSessionId();
     this.sessionId = mySessionId;
+    this.pruneOldClaims();
+    if (!this.claimPruneTimer) {
+      this.claimPruneTimer = setInterval(() => this.pruneOldClaims(), CLAIM_PRUNE_INTERVAL_MS);
+      this.claimPruneTimer.unref?.();
+    }
     for (const job of this.storage.getAllJobs()) {
       if (!CronScheduler.isLoadedFor(job, mySessionId)) continue;
       if (job.lastStatus === "running") {
@@ -104,6 +190,27 @@ export class CronScheduler {
         this.scheduleJob(job);
       }
     }
+  }
+
+  private pruneOldClaims(): void {
+    try {
+      const removed = pruneClaims(this.ctx.cwd);
+      if (removed > 0) this.report(`Pruned ${removed} old singleton claim file(s)`);
+    } catch (error) {
+      this.report(`Failed to prune singleton claims: ${errorMessage(error)}`, "warning");
+    }
+  }
+
+  private cancelPendingClaim(id: string): void {
+    const pending = this.pendingClaims.get(id);
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    this.pendingClaims.delete(id);
+    pending.resolve(false);
+  }
+
+  private cancelAllPendingClaims(): void {
+    for (const id of [...this.pendingClaims.keys()]) this.cancelPendingClaim(id);
   }
 
   /**
@@ -116,11 +223,13 @@ export class CronScheduler {
     const live = this.ctx.sessionManager.getSessionId();
     if (this.sessionId === undefined || this.sessionId === live) return;
     this.sessionId = live;
+    this.cancelAllPendingClaims();
     for (const cron of this.jobs.values()) cron.stop();
     this.jobs.clear();
     for (const interval of this.intervals.values()) clearInterval(interval);
     this.intervals.clear();
     this.intervalStarts.clear();
+    this.scheduled.clear();
     this.clearIdleTimers();
     this.idleJobs.clear();
     this.start();
@@ -142,6 +251,11 @@ export class CronScheduler {
    * processes.
    */
   stop(): Promise<void> {
+    this.cancelAllPendingClaims();
+    if (this.claimPruneTimer) {
+      clearInterval(this.claimPruneTimer);
+      this.claimPruneTimer = undefined;
+    }
     // Stop all cron jobs
     for (const cron of this.jobs.values()) {
       cron.stop();
@@ -154,9 +268,11 @@ export class CronScheduler {
     }
     this.intervals.clear();
     this.intervalStarts.clear();
+    this.scheduled.clear();
 
     this.clearIdleTimers();
     this.idleJobs.clear();
+    this.pendingInline.clear();
 
     // Abort any in-flight subagent runs so they don't keep streaming or post
     // markers against a stale pi reference after session shutdown.
@@ -193,15 +309,79 @@ export class CronScheduler {
   updateJob(id: string, updated: CronJob): void {
     // Re-enabling a disabled idle job lets it fire again in this stretch and
     // waits its full duration. Editing an enabled one (even from its own turn)
-    // keeps both its fired flag and its original start, so it neither re-arms
-    // nor gets pushed back.
+    // keeps its fired flag and a same-schedule timer, so it neither re-arms
+    // nor gets pushed back; only timing/model/scope edits reschedule.
     const previous = this.idleJobs.get(id);
+    const current = this.scheduled.get(id);
     if (!previous) this.firedThisStretch.delete(id);
-    this.unscheduleJob(id);
     if (updated.enabled) {
-      this.scheduleJob(updated, previous?.since);
+      const sameTimer =
+        current !== undefined && this.scheduleSignature(current) === this.scheduleSignature(updated);
+      if (sameTimer) {
+        this.scheduled.set(id, { ...updated });
+        if (previous) previous.job = updated;
+      } else {
+        this.cancelPendingClaim(id);
+        this.unscheduleJob(id);
+        this.scheduleJob(updated, previous?.since);
+      }
+    } else {
+      this.cancelPendingClaim(id);
+      this.unscheduleJob(id);
     }
     this.emitChange({ type: "update", job: updated });
+  }
+
+  /**
+   * Reconcile the armed timers with the store: schedule jobs another process
+   * added, drop removed/disabled/rebound ones, reschedule only those whose
+   * timing signature changed. Called after the store watcher fires.
+   */
+  syncFromStorage(): void {
+    if (this.sessionId === undefined) return;
+    const mySessionId = this.ctx.sessionManager.getSessionId();
+    const jobs = this.storage
+      .getAllJobs()
+      .filter((job) => CronScheduler.isLoadedFor(job, mySessionId));
+    const byId = new Map(jobs.map((job) => [job.id, job]));
+    let changed = false;
+
+    for (const id of [...this.scheduled.keys()]) {
+      if (!byId.has(id)) {
+        this.unscheduleJob(id);
+        changed = true;
+      }
+    }
+
+    for (const job of jobs) {
+      const current = this.scheduled.get(job.id);
+      if (!job.enabled) {
+        if (current) {
+          this.unscheduleJob(job.id);
+          changed = true;
+        }
+        continue;
+      }
+      if (!current) {
+        this.scheduleJob(job);
+        changed = true;
+        continue;
+      }
+      if (this.scheduleSignature(current) !== this.scheduleSignature(job)) {
+        const previous = this.idleJobs.get(job.id);
+        this.cancelPendingClaim(job.id);
+        this.unscheduleJob(job.id);
+        this.scheduleJob(job, previous?.since);
+        changed = true;
+      } else {
+        // Snapshot: fake/in-memory stores may mutate the job object in place.
+        this.scheduled.set(job.id, { ...job });
+        const idle = this.idleJobs.get(job.id);
+        if (idle) idle.job = job;
+      }
+    }
+
+    if (changed) this.emitChange({ type: "update" });
   }
 
   /**
@@ -217,7 +397,7 @@ export class CronScheduler {
       return next || null;
     }
     const started = this.intervalStarts.get(jobId);
-    const job = started === undefined ? undefined : this.storage.getJob(jobId);
+    const job = started === undefined ? undefined : (this.scheduled.get(jobId) ?? this.storage.getJob(jobId));
     if (started !== undefined && job?.intervalMs) return new Date(started + job.intervalMs);
     return null;
   }
@@ -230,6 +410,7 @@ export class CronScheduler {
    */
   onSettled(aborted = false): void {
     this.busy = false;
+    this.pendingInline.clear();
     if (this.userRun || aborted) this.lastUserActivity = Date.now();
     this.userRun = false;
     this.rearmIdleJobs();
@@ -347,7 +528,7 @@ export class CronScheduler {
       // then never emits agent_settled; poll until it is idle again.
       // An inline job's prompt from another idle job is still in preflight:
       // wait for its run. Bounded, in case that prompt never starts a run.
-      const inlinePending = !job.model && Date.now() - this.inlineFireAt < IDLE_RETRY_MS;
+      const inlinePending = !this.usesSubagent(job) && Date.now() - this.inlineFireAt < IDLE_RETRY_MS;
       if (!this.agentIdle() || this.ctx.hasPendingMessages?.() || inlinePending) {
         this.setIdleTimer(job, fireAt, IDLE_RETRY_MS);
         return;
@@ -357,8 +538,8 @@ export class CronScheduler {
       if (!fresh?.enabled) return;
       if (!CronScheduler.isLoadedFor(fresh, this.ctx.sessionManager.getSessionId())) return;
       this.firedThisStretch.add(job.id);
-      if (!job.model) this.inlineFireAt = Date.now();
-      void this.executeJob(job);
+      if (!this.usesSubagent(job)) this.inlineFireAt = Date.now();
+      void this.dispatchJob(job);
     }, Math.max(0, delay));
     this.idleTimers.set(job.id, { timer, fireAt });
   }
@@ -387,24 +568,29 @@ export class CronScheduler {
         // over-limit timer after 1 ms, so disable the job instead.
         if (job.intervalMs > MAX_INTERVAL_MS) {
           const error = `Duration ${job.schedule} exceeds the ~24-day timer limit; use a cron expression instead`;
-          console.warn(`Job ${job.id} (${job.name}): ${error}`);
+          this.report(`Job ${job.id} (${job.name}): ${error}`, "warning");
           this.storage.updateJob(job.id, { enabled: false, lastStatus: "error" });
           this.emitChange({ type: "error", jobId: job.id, error });
           return;
         }
       }
+      this.scheduled.set(job.id, { ...job });
       if (job.type === "idle" && job.intervalMs) {
         const since = idleSince ?? Date.now();
         this.idleJobs.set(job.id, { job, since });
         // Armed now only if the agent is idle; otherwise on the next settle.
         this.armIdleJob(job, since);
       } else if (job.type === "interval" && job.intervalMs) {
-        // Interval-based scheduling
-        const interval = setInterval(() => {
-          this.executeJob(job);
-        }, job.intervalMs);
-        this.intervals.set(job.id, interval);
-        this.intervalStarts.set(job.id, Date.now());
+        if (this.usesSingleton(job)) {
+          this.armAlignedInterval(job, job.intervalMs);
+        } else {
+          // Interval-based scheduling
+          const interval = setInterval(() => {
+            void this.dispatchJob(job);
+          }, job.intervalMs);
+          this.intervals.set(job.id, interval);
+          this.intervalStarts.set(job.id, Date.now());
+        }
       } else if (job.type === "once") {
         // One-shot execution at a specific time
         // Uses Cron with a Date instead of setTimeout to avoid the 32-bit
@@ -413,15 +599,17 @@ export class CronScheduler {
         const targetDate = new Date(job.schedule);
         if (targetDate.getTime() > Date.now()) {
           const cron = new Cron(targetDate, () => {
-            this.executeJob(job);
-            // Auto-disable one-shot jobs after execution
-            this.storage.updateJob(job.id, { enabled: false });
-            this.emitChange({ type: "update", job: { ...job, enabled: false } });
+            void this.dispatchJob(job).then((ran) => {
+              if (!ran) return; // a singleton loser leaves ownership to the winner
+              // Auto-disable one-shot jobs after execution
+              this.storage.updateJob(job.id, { enabled: false });
+              this.emitChange({ type: "update", job: { ...job, enabled: false } });
+            });
           });
           this.jobs.set(job.id, cron);
         } else {
-          // Job is in the past - disable it and log warning
-          console.warn(`Job ${job.id} (${job.name}) scheduled for past time: ${job.schedule}`);
+          // Job is in the past - disable it and warn
+          this.report(`Job ${job.id} (${job.name}) scheduled for past time: ${job.schedule}`, "warning");
           this.storage.updateJob(job.id, { 
             enabled: false,
             lastStatus: "error" 
@@ -435,12 +623,12 @@ export class CronScheduler {
       } else {
         // Standard cron expression
         const cron = new Cron(job.schedule, () => {
-          this.executeJob(job);
+          void this.dispatchJob(job);
         });
         this.jobs.set(job.id, cron);
       }
     } catch (error) {
-      console.error(`Failed to schedule job ${job.id}:`, error);
+      this.report(`Failed to schedule job ${job.id}: ${errorMessage(error)}`, "error");
       this.emitChange({
         type: "error",
         jobId: job.id,
@@ -450,9 +638,90 @@ export class CronScheduler {
   }
 
   /**
+   * Singleton interval scheduling: every session arms its timer to the same
+   * epoch-aligned boundaries, so claim occurrences line up across processes
+   * even when they started at different times.
+   */
+  private armAlignedInterval(job: CronJob, intervalMs: number): void {
+    const nextDue = Math.ceil((Date.now() + 1) / intervalMs) * intervalMs;
+    this.intervalStarts.set(job.id, nextDue - intervalMs);
+    this.armAlignedIntervalAt(job, intervalMs, nextDue);
+  }
+
+  private armAlignedIntervalAt(job: CronJob, intervalMs: number, nextDue: number): void {
+    const delay = Math.max(0, nextDue - Date.now());
+    const timer = setTimeout(() => {
+      if (this.intervals.get(job.id) !== timer) return;
+      void this.dispatchJob(job, nextDue).then(() => {
+        if (this.intervals.get(job.id) !== timer) return;
+        if (!this.scheduled.has(job.id)) return;
+        const fresh = this.storage.getJob(job.id);
+        if (
+          !fresh?.enabled ||
+          !CronScheduler.isLoadedFor(fresh, this.ctx.sessionManager.getSessionId())
+        ) {
+          this.unscheduleJob(job.id);
+          return;
+        }
+        // Re-align to the clock instead of `nextDue + intervalMs`: after a
+        // deferred claim window that tick is stale and would fire in a burst.
+        const next = Math.ceil((Date.now() + 1) / intervalMs) * intervalMs;
+        this.intervalStarts.set(job.id, next - intervalMs);
+        this.armAlignedIntervalAt(job, intervalMs, next);
+      });
+    }, delay);
+    this.intervals.set(job.id, timer);
+  }
+
+  /**
+   * Fire a job occurrence. A singleton job must win the cross-process claim
+   * for this occurrence before its prompt is delivered; losers touch nothing.
+   * Returns whether the job ran (or, for non-singleton jobs, was dispatched).
+   */
+  private async dispatchJob(job: CronJob, occurrence?: number): Promise<boolean> {
+    if (!this.usesSubagent(job) && this.inlinePending(job.id)) {
+      this.report(
+        `Skipping scheduled prompt ${job.name} (${job.id}): previous inline prompt is still pending`,
+        "info",
+      );
+      return false;
+    }
+    if (this.usesSingleton(job)) {
+      const at = occurrence ?? claimOccurrence(job, Date.now());
+      if (this.ctx.hasUI === false && job.singletonPreferTui !== false) {
+        const proceed = await this.waitForClaimWindow(job.id);
+        if (!proceed) return false;
+      }
+      if (!tryClaim(this.ctx.cwd, job, this.ctx.sessionManager.getSessionId(), at)) {
+        return false;
+      }
+    }
+    await this.executeJob(job);
+    return true;
+  }
+
+  /** Defer briefly so an open TUI session can claim first; resolves false if cancelled. */
+  private waitForClaimWindow(id: string): Promise<boolean> {
+    this.cancelPendingClaim(id);
+    return new Promise((resolve) => {
+      const entry = {
+        timer: setTimeout(() => {
+          if (this.pendingClaims.get(id) === entry) this.pendingClaims.delete(id);
+          resolve(true);
+        }, SINGLETON_TUI_WAIT_MS),
+        resolve,
+      };
+      this.pendingClaims.set(id, entry);
+    });
+  }
+
+  /**
    * Unschedule a job
    */
   private unscheduleJob(id: string): void {
+    this.cancelPendingClaim(id);
+    this.pendingInline.delete(id);
+    this.scheduled.delete(id);
     const cron = this.jobs.get(id);
     if (cron) {
       cron.stop();
@@ -470,29 +739,47 @@ export class CronScheduler {
     this.idleJobs.delete(id);
   }
 
+  /** Whether a previous inline delivery for this job is still queued or running. */
+  private inlinePending(jobId: string): boolean {
+    if (!this.pendingInline.has(jobId)) return false;
+    if (this.busy || this.ctx.hasPendingMessages?.()) return true;
+    // No active run and no queued message: the previous prompt is done (or
+    // never started a run), so let this occurrence through.
+    this.pendingInline.delete(jobId);
+    return false;
+  }
+
   /**
    * Execute a job's prompt
    */
   private async executeJob(job: CronJob): Promise<void> {
     // Re-read before firing — closure-captured `job` is stale if storage was
-    // edited mid-tick (removed, disabled, or `session` rebound by hand-edit).
+    // edited mid-tick (removed, disabled, or `session` rebound by hand-edit)
+    // or another process changed the prompt/model.
     const fresh = this.storage.getJob(job.id);
     if (!fresh?.enabled) return;
     if (!CronScheduler.isLoadedFor(fresh, this.ctx.sessionManager.getSessionId())) return;
 
-    console.log(`Executing scheduled prompt: ${job.name} (${job.id})`);
+    this.report(`Executing scheduled prompt: ${fresh.name} (${fresh.id})`);
 
-    if (job.model) {
-      this.executeJobInSubagent(job);
+    if (this.usesSubagent(fresh)) {
+      this.executeJobInSubagent(fresh);
+      return;
+    }
+    if (this.inlinePending(fresh.id)) {
+      this.report(
+        `Skipping scheduled prompt ${fresh.name} (${fresh.id}): previous inline prompt is still pending`,
+        "info",
+      );
       return;
     }
 
     try {
       // Update status to running
-      this.storage.updateJob(job.id, {
+      this.storage.updateJob(fresh.id, {
         lastStatus: "running",
       });
-      this.emitChange({ type: "fire", job });
+      this.emitChange({ type: "fire", job: fresh });
 
       // Visible-only marker. The renderer reads from `details`, so `content`
       // is intentionally empty — putting the prompt text in `content` would
@@ -506,41 +793,35 @@ export class CronScheduler {
         customType: "scheduled_prompt",
         content: [],
         display: true,
-        details: { jobId: job.id, jobName: job.name, prompt: job.prompt },
+        details: { jobId: fresh.id, jobName: fresh.name, prompt: fresh.prompt },
       });
 
+      this.pendingInline.add(fresh.id);
       // Then send the actual prompt to the agent — this is the single LLM-visible delivery.
-      this.pi.sendUserMessage(job.prompt, { deliverAs: "followUp" });
+      this.pi.sendUserMessage(fresh.prompt, { deliverAs: "followUp" });
 
-      // Update job execution stats.
-      //
-      // `job` here is captured by the croner closure in `scheduleJob` and is
-      // therefore frozen at the value it had when the scheduler was created —
-      // reading `job.runCount` yields a stale count, so incrementing it writes
-      // the same value to storage on every fire and the counter never advances.
-      // Re-read from storage to get the latest known count.
-      const nextRun = this.getNextRun(job.id);
-      const latest = this.storage.getJob(job.id);
-      const currentRunCount = latest?.runCount ?? job.runCount;
-      const newRunCount = currentRunCount + 1;
-      this.storage.updateJob(job.id, {
+      // Update job execution stats. The increment is atomic under the store
+      // lock so two sessions firing the same shared job cannot lose a count.
+      const nextRun = this.getNextRun(fresh.id);
+      const incremented = this.storage.incrementRunCount(fresh.id, nextRun?.toISOString());
+      const newRunCount = incremented?.runCount ?? fresh.runCount + 1;
+      this.storage.updateJob(fresh.id, {
         lastRun: new Date().toISOString(),
         lastStatus: "success",
-        runCount: newRunCount,
-        nextRun: nextRun?.toISOString(),
       });
 
-      this.enforceMaxRuns(job, newRunCount);
-      this.emitChange({ type: "fire", job });
+      this.enforceMaxRuns(fresh, newRunCount);
+      this.emitChange({ type: "fire", job: fresh });
     } catch (error) {
-      console.error(`Failed to execute job ${job.id}:`, error);
-      this.storage.updateJob(job.id, {
+      this.pendingInline.delete(fresh.id);
+      this.report(`Failed to execute job ${fresh.id}: ${errorMessage(error)}`, "error");
+      this.storage.updateJob(fresh.id, {
         lastRun: new Date().toISOString(),
         lastStatus: "error",
       });
       this.emitChange({
         type: "error",
-        jobId: job.id,
+        jobId: fresh.id,
         error: error instanceof Error ? error.message : String(error),
       });
     }
@@ -596,16 +877,13 @@ export class CronScheduler {
         // during teardown) and must never leave the job stuck in "running".
         if (result.ok) {
           const outputSnippet = snippet(result.text.trim()) || "(subagent produced no text output)";
-          // Re-read runCount from storage; `job` here is the closure-captured
-          // snapshot from scheduleJob and would yield a stale count.
-          const latest = this.storage.getJob(job.id);
-          const currentRunCount = latest?.runCount ?? job.runCount;
-          const newRunCount = currentRunCount + 1;
+          // Atomic increment under the store lock; `job` is a snapshot and
+          // would otherwise yield a stale count across sessions.
+          const incremented = this.storage.incrementRunCount(job.id, nextRun?.toISOString());
+          const newRunCount = incremented?.runCount ?? job.runCount + 1;
           this.storage.updateJob(job.id, {
             lastRun: new Date().toISOString(),
             lastStatus: "success",
-            runCount: newRunCount,
-            nextRun: nextRun?.toISOString(),
           });
           this.enforceMaxRuns(job, newRunCount);
           this.emitChange({ type: "fire", job });
@@ -633,7 +911,7 @@ export class CronScheduler {
               notify ? { deliverAs: "followUp", triggerTurn: true } : undefined,
             );
           } catch (markerErr) {
-            console.error(`Failed to post subagent_done marker for job ${job.id}:`, markerErr);
+            this.report(`Failed to post subagent_done marker for job ${job.id}: ${errorMessage(markerErr)}`, "error");
           }
         } else {
           // Truncate the error the same way as the success snippet — verbose
@@ -664,13 +942,13 @@ export class CronScheduler {
               notify ? { deliverAs: "followUp", triggerTurn: true } : undefined,
             );
           } catch (markerErr) {
-            console.error(`Failed to post subagent_error marker for job ${job.id}:`, markerErr);
+            this.report(`Failed to post subagent_error marker for job ${job.id}: ${errorMessage(markerErr)}`, "error");
           }
         }
       } catch (error) {
         // Outer backstop: anything else (e.g. storage write failure) shouldn't
         // escape the IIFE as an unhandled rejection.
-        console.error(`Subagent completion handler failed for job ${job.id}:`, error);
+        this.report(`Subagent completion handler failed for job ${job.id}: ${errorMessage(error)}`, "error");
       }
     })();
     this.inflightSubagents.add(run);

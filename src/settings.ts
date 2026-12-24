@@ -20,6 +20,18 @@ export interface ScheduleSettings {
    * `"workdir"` omits the field so every pi in this cwd fires it.
    */
   defaultJobScope?: JobScope;
+  /**
+   * When true, jobs with `model` are not run in a separate subagent session;
+   * they run inline like any other job. Default false.
+   */
+  disableSubagents?: boolean;
+  /** When true, newly-created shared workdir jobs default to singleton claims. */
+  defaultSingleton?: boolean;
+  /**
+   * When true (default), non-TUI sessions defer their singleton claim briefly
+   * so an open TUI session wins the occurrence.
+   */
+  defaultSingletonPreferTui?: boolean;
 }
 
 const FILE = "schedule-prompts-settings.json";
@@ -31,6 +43,11 @@ function sanitize(raw: unknown): ScheduleSettings {
   if (typeof r.widgetVisible === "boolean") out.widgetVisible = r.widgetVisible;
   if (r.defaultJobScope === "session" || r.defaultJobScope === "workdir") {
     out.defaultJobScope = r.defaultJobScope;
+  }
+  if (typeof r.disableSubagents === "boolean") out.disableSubagents = r.disableSubagents;
+  if (typeof r.defaultSingleton === "boolean") out.defaultSingleton = r.defaultSingleton;
+  if (typeof r.defaultSingletonPreferTui === "boolean") {
+    out.defaultSingletonPreferTui = r.defaultSingletonPreferTui;
   }
   return out;
 }

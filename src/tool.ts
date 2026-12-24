@@ -1,9 +1,9 @@
 import type { ToolDefinition } from "@oh-my-pi/pi-coding-agent";
 import { nanoid } from "nanoid";
 import { CronScheduler, displaySchedule, formatLocal } from "./scheduler.js";
-import type { JobScope } from "./settings.js";
+import type { JobScope, ScheduleSettings } from "./settings.js";
 import type { CronStorage } from "./storage.js";
-import type { CronJob, CronJobType, CronToolDetails, } from "./types.js";
+import type { CronJob, CronJobType, CronToolDetails } from "./types.js";
 import { CronToolParams } from "./types.js";
 
 /**
@@ -14,6 +14,7 @@ export function createCronTool(
   getStorage: () => CronStorage,
   getScheduler: () => CronScheduler,
   getDefaultScope: () => JobScope = () => "session",
+  getSettings: () => ScheduleSettings = () => ({}),
 ): ToolDefinition<typeof CronToolParams, CronToolDetails> {
   return {
     name: "schedule_prompt",
@@ -22,12 +23,14 @@ export function createCronTool(
       "Schedule a prompt to run later, triggered by time or by user inactivity. Use it when the user wants something to happen at a time ('every morning', 'in 10 minutes', 'at 5pm') or after they have been inactive ('if I'm away for 15 minutes'). To do work now or in parallel, do it directly instead of scheduling it a few seconds out.\n" +
       "IMPORTANT: action='add' requires 'schedule' and 'prompt', and 'type' must match the schedule's format: 'cron' (default) takes a 6-field cron expression ('0 0 9 * * *' = 9am daily); 'once' takes a relative time ('+10m') or ISO timestamp; 'interval' and 'idle' take a duration ('5m').\n" +
       "When a job fires without 'model', its prompt arrives in this chat as a user message for you to act on. With 'model', it runs in a separate session that cannot see this chat. Jobs fire only while pi is running. You cannot add jobs while a scheduled prompt is among the last few messages of this chat (prevents loops); ask the user to retry after the next exchange.\n" +
+      "Scope: 'session' binds the job to this pi session; 'workdir' lets every pi in this cwd schedule it. Non-idle workdir jobs are singleton only when singleton=true (or the defaultSingleton setting is on): sessions race through claim files so each due time fires once. Without singleton, every session fires duplicates; singletonPreferTui=false drops the brief TUI preference window.\n" +
       "Actions: add (schedule+prompt); list (shows jobs and their IDs); update (jobId; changes any field except 'type'; to change type, remove and re-add); enable/disable/remove (jobId); cleanup (deletes all disabled jobs).",
     parameters: CronToolParams,
 
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const storage = getStorage();
       const scheduler = getScheduler();
+      const settings = getSettings();
       
       // Prevent recursive scheduling from within scheduled prompts
       if (params.action === "add") {
@@ -67,6 +70,11 @@ export function createCronTool(
                 "'model' must be a non-empty string. Omit the field for inline (no-model) jobs."
               );
             }
+            if (params.model !== undefined && settings.disableSubagents === true) {
+              throw new Error(
+                "'model' was given but Subagents are disabled in schedule-prompts settings; omit 'model' to run inline or enable subagents first."
+              );
+            }
 
             // Generate name if not provided
             const jobName = params.name || `job-${nanoid(6)}`;
@@ -87,9 +95,39 @@ export function createCronTool(
             const schedule = validated.schedule;
             const intervalMs = validated.intervalMs;
 
-            const now = new Date().toISOString();
+            const explicitScope = params.scope;
+            let scope: JobScope = explicitScope ?? getDefaultScope();
+            const defaultSingleton = settings.defaultSingleton === true;
+            if (params.singleton === true && explicitScope === "session") {
+              throw new Error("'singleton' applies only to workdir jobs; use scope='workdir' or drop 'singleton'.");
+            }
+            if (params.singleton === true && type === "idle") {
+              throw new Error("'singleton' is not supported for idle jobs.");
+            }
+            if (params.singleton === true) {
+              // A singleton job cannot be session-bound: promote the defaulted scope.
+              scope = "workdir";
+            } else if (
+              explicitScope === undefined &&
+              defaultSingleton &&
+              scope === "session" &&
+              params.singleton === undefined
+            ) {
+              // defaultSingleton makes new jobs shared workdir singletons unless
+              // the caller explicitly picked session scope.
+              scope = "workdir";
+            }
             const session =
-              getDefaultScope() === "session" ? ctx.sessionManager.getSessionId() : undefined;
+              scope === "session" ? ctx.sessionManager.getSessionId() : undefined;
+            const singleton =
+              scope === "workdir" && type !== "idle" && params.singleton !== false &&
+              (params.singleton === true || defaultSingleton)
+                ? true
+                : undefined;
+            if (params.singletonPreferTui !== undefined && singleton !== true) {
+              throw new Error("'singletonPreferTui' applies only to singleton jobs; set 'singleton': true first.");
+            }
+            const now = new Date().toISOString();
             const job: CronJob = {
               id: nanoid(10),
               name: jobName,
@@ -107,6 +145,8 @@ export function createCronTool(
               skills: params.skills,
               maxRuns: params.maxRuns,
               session,
+              singleton,
+              singletonPreferTui: singleton === true ? params.singletonPreferTui : undefined,
             };
 
             storage.addJob(job);
@@ -119,11 +159,12 @@ export function createCronTool(
               ? `\nModel: ${job.model} (runs in separate session${job.notify ? ", notifies parent" : ""}${job.extensions ? ", extensions" : ""}${job.skills ? ", skills" : ""})`
               : "";
             const maxRunsLine = job.maxRuns !== undefined ? `\nMax runs: ${job.maxRuns}` : "";
+            const scopeLine = `\nScope: ${job.session ? "session-bound" : "workdir"}${job.singleton ? " (singleton)" : ""}`;
             return {
               content: [
                 {
                   type: "text",
-                  text: `✓ Created cron job "${job.name}" (${job.id})\nType: ${job.type}\nSchedule: ${displaySchedule(job)}\nPrompt: ${job.prompt}${modelLine}${maxRunsLine}`,
+                  text: `✓ Created cron job "${job.name}" (${job.id})\nType: ${job.type}\nSchedule: ${displaySchedule(job)}\nPrompt: ${job.prompt}${modelLine}${scopeLine}${maxRunsLine}`,
                 },
               ],
               details,
@@ -247,6 +288,11 @@ export function createCronTool(
                 "'model' must be a non-empty string. To switch a job back to inline, remove and re-add it without 'model'."
               );
             }
+            if (params.model !== undefined && settings.disableSubagents === true) {
+              throw new Error(
+                "'model' was given but Subagents are disabled in schedule-prompts settings; enable subagents first."
+              );
+            }
 
             const updates: Partial<CronJob> = {};
             if (params.name && params.name !== job.name) {
@@ -277,6 +323,37 @@ export function createCronTool(
               if (!validated.ok) throw new Error(validated.error);
               updates.schedule = validated.schedule;
               if (validated.intervalMs !== undefined) updates.intervalMs = validated.intervalMs;
+            }
+
+            const nextSession =
+              params.scope === undefined
+                ? job.session
+                : params.scope === "session"
+                  ? ctx.sessionManager.getSessionId()
+                  : undefined;
+            const nextSingleton =
+              params.singleton === true
+                ? true
+                : params.singleton === false
+                  ? false
+                  : job.singleton === true;
+            if (nextSingleton && nextSession) {
+              throw new Error("'singleton' applies only to workdir jobs; use scope='workdir' or set singleton=false.");
+            }
+            if (nextSingleton && job.type === "idle") {
+              throw new Error("'singleton' is not supported for idle jobs.");
+            }
+            if (params.singletonPreferTui !== undefined && !nextSingleton) {
+              throw new Error("'singletonPreferTui' applies only to singleton jobs; enable 'singleton' first.");
+            }
+            if (params.scope !== undefined) updates.session = nextSession;
+            if (params.scope !== undefined || params.singleton !== undefined) {
+              updates.singleton = nextSingleton ? true : undefined;
+            }
+            if (params.singletonPreferTui !== undefined) {
+              updates.singletonPreferTui = params.singletonPreferTui;
+            } else if (params.singleton === false) {
+              updates.singletonPreferTui = undefined;
             }
 
             storage.updateJob(params.jobId, updates);
@@ -324,6 +401,14 @@ export function createCronTool(
               if (job.model) {
                 lines.push(`  Model: ${job.model} (runs in separate session${job.notify ? ", notifies parent" : ""}${job.extensions ? ", extensions" : ""}${job.skills ? ", skills" : ""})`);
               }
+              const scopeStr = job.session
+                ? "session-bound"
+                : job.type === "idle"
+                  ? "workdir"
+                  : job.singleton === true
+                    ? "workdir (singleton)"
+                    : "workdir (duplicates allowed)";
+              lines.push(`  Scope: ${scopeStr}`);
               lines.push(`  Prompt: ${job.prompt}`);
               lines.push(`  ${lastStr} ${nextStr ? `| ${nextStr}` : ""}`);
               const maxRunsStr = job.maxRuns !== undefined ? `/${job.maxRuns}` : "";
@@ -415,6 +500,14 @@ export function createCronTool(
           lines.push(
             `  ${theme.fg("dim", "Type:")} ${job.type} ${theme.fg("dim", "| Schedule:")} ${displaySchedule(job)}`
           );
+          const scopeStr = job.session
+            ? "session-bound"
+            : job.type === "idle"
+              ? "workdir"
+              : job.singleton === true
+                ? "workdir (singleton)"
+                : "workdir (duplicates allowed)";
+          lines.push(`  ${theme.fg("dim", "Scope:")} ${scopeStr}`);
           if (job.model) {
             const subagentTag = job.notify ? "(subagent, notifies parent)" : "(subagent)";
             const tags = [];

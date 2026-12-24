@@ -5,11 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.1-mimi.2] - 2026-12-24
+
+### Added
+- Cross-process job visibility: the per-project store is now written through a locked read-modify-write, run counts are incremented under the same lock, and `fs.watch` on the projects directory reloads jobs added/updated/removed by other pi sessions in the same project live.
+- Cross-process singleton claims for shared workdir jobs: when `singleton` is true, sessions race through per-occurrence claim files (UTC-hour buckets, 7-day pruning; monthly claim cleanup) so each due time fires at most once. Non-TUI sessions wait ~1.5s before claiming so an open TUI wins (`singletonPreferTui`, default true).
+- `scope`/`singleton`/`singletonPreferTui` parameters on `schedule_prompt`; Jobs view `g` toggles singleton; add flow asks whether a shared job is singleton.
+- `disableSubagents` setting and Settings menu toggle: all jobs run inline (injected into the parent chat) instead of spawning subagent sessions.
+- `defaultSingleton` and `defaultSingletonPreferTui` settings.
 
 ### Changed
 - Renamed the omp port to `omp-heartbeat` and switched the package manifest to the `omp` extension key.
 - Documented omp-specific runtime, storage, UI and lifecycle behavior in the README.
+- Shared workdir jobs are no longer singleton by default; singleton is opt-in via `singleton: true` or the `defaultSingleton` setting.
+
+### Fixed
+- Recurring inline jobs no longer queue duplicate occurrences while a previous prompt from the same job is still running or pending; long turns previously accumulated one `followUp` prompt per tick and replayed them back-to-back on settle.
+- The extension now passes the live settings object to `schedule_prompt`, so `disableSubagents` and `defaultSingleton` settings apply to tool calls as well as the UI.
 
 ## [0.5.1] - 2026-11-16
 

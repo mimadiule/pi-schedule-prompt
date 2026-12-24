@@ -136,8 +136,8 @@ The widget displays below your editor (only when jobs exist):
 
 `/schedule-prompt` opens a two-item menu:
 
-- **Jobs** — full-screen overlay listing every scheduled prompt in this cwd. Your session's jobs are at the top; jobs bound to other sessions render read-only below. Hotkeys: `↑`/`↓` select, `a` add (opens the input series — name/type/schedule/prompt/scope/confirm), `t` toggle enabled, `s` toggle scope (session-bound ↔ shared with all omp sessions in this project), `x` remove (with `y/n` confirm), `c` cleanup all disabled jobs, `q`/`esc` close.
-- **Settings** — widget visibility and the default scope for new jobs (`Bind new jobs to session: yes/no`). Persists across sessions.
+- **Jobs** — full-screen overlay listing every scheduled prompt in this cwd. Your session's jobs are at the top; jobs bound to other sessions render read-only below. Hotkeys: `↑`/`↓` select, `a` add (opens the input series — name/type/schedule/prompt/scope/singleton/confirm), `t` toggle enabled, `s` toggle scope (session-bound ↔ workdir, shared with all omp sessions in this project), `g` toggle singleton for shared non-idle jobs, `x` remove (with `y/n` confirm), `c` cleanup all disabled jobs, `q`/`esc` close.
+- **Settings** — widget visibility, the default scope for new jobs (`Bind new jobs to session: yes/no`), and `Disable subagent runs (all jobs inline): yes/no`. Persists across sessions.
 
 ### Tool Parameters (`schedule_prompt`)
 
@@ -155,6 +155,9 @@ The widget displays below your editor (only when jobs exist):
 | `extensions` | boolean or string[] | no | Subagent-only. If `true`, loads all registered extensions; an array of package names loads only those. Unset or empty array = none (default). Enabling extensions also grants the subagent the full builtin toolset (not just the default read/write/bash set) — required for extension-provided tools to activate. No-op for inline (no-model) jobs |
 | `skills` | boolean or string[] | no | Subagent-only. If `true`, loads all skills; an array of skill names loads only those. Unset or empty array = none (default). No-op for inline (no-model) jobs |
 | `maxRuns` | positive integer | no | Optional cap on total executions. Once `runCount` reaches this value the job disables itself automatically |
+| `scope` | `session` \| `workdir` | no | `session` binds the job to this pi session; `workdir` shares it across every pi session in this cwd. Defaults to the `defaultJobScope` setting (`session`). Passing `singleton: true` with `scope: "session"` is rejected |
+| `singleton` | boolean | no | Workdir non-idle jobs only. When `true`, sessions race through per-occurrence claim files so each due time fires once across every pi session; when omitted/false, every session fires it (duplicates). `idle` jobs cannot be singleton. Defaults to the `defaultSingleton` setting |
+| `singletonPreferTui` | boolean | no | Singleton jobs only. Default `true`: non-TUI sessions wait ~1.5s before claiming so an open TUI wins. Set `false` so all sessions claim immediately |
 
 ### Schedule Formats
 
@@ -169,6 +172,8 @@ The tool accepts multiple time formats:
 | **Cron expression** | `0 */5 * * * *` | cron | Runs on cron schedule |
 
 Times are displayed in local time with their UTC offset. Cron expressions fire in the timezone Node.js runs in. If times show `+00:00` or cron jobs fire in UTC inside a container, set the `TZ` environment variable explicitly (e.g. `-e TZ=America/Asuncion`).
+
+Shared workdir jobs coordinate across processes through claim files under `<agentDir>/schedule-prompts/claims/`, pruned after 7 days. The store is watched (`fs.watch` on the projects dir) so jobs added, updated, or removed by another pi session in the same project appear live. Store writes and run-count increments are serialized with a cross-process lock (`<store>.lock` directory).
 
 **Cron format** (6 fields - **must include seconds**):
 

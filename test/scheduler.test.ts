@@ -2,6 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CronScheduler, displaySchedule, formatLocal } from "../src/scheduler.js";
 import type { CronJob } from "../src/types.js";
 
+vi.mock("@oh-my-pi/pi-coding-agent", () => ({
+  getAgentDir: () => process.env.PI_CODING_AGENT_DIR ?? "/tmp/agent",
+}));
+vi.mock("@oh-my-pi/pi-utils", () => ({ CONFIG_DIR_NAME: ".omp" }));
+
 // Mock the subagent runner: scheduler tests don't actually want to spin up an
 // in-memory AgentSession, just verify the scheduler's wiring around it.
 vi.mock("../src/subagent.js", () => ({
@@ -26,6 +31,13 @@ function makeStorage(seedJobs: CronJob[] = []) {
       Object.assign(job, partial);
       return true;
     },
+    incrementRunCount: (id: string, nextRun?: string) => {
+      const job = jobs.get(id);
+      if (!job) return undefined;
+      job.runCount = (job.runCount ?? 0) + 1;
+      if (nextRun !== undefined) job.nextRun = nextRun;
+      return job;
+    },
     getJob: (id: string) => jobs.get(id),
     getAllJobs: () => Array.from(jobs.values()),
     getStorePath: () => ":memory:",
@@ -41,9 +53,14 @@ function makePi() {
   } as any;
 }
 
-function makeCtx(sessionId = "test-session") {
+function makeCtx(
+  sessionId = "test-session",
+  opts: { hasUI?: boolean; ui?: Record<string, unknown> } = {},
+) {
   return {
     cwd: "/tmp",
+    hasUI: opts.hasUI,
+    ui: opts.ui,
     modelRegistry: { find: () => undefined, getAvailable: () => [] },
     sessionManager: { getSessionId: () => sessionId },
   } as any;
@@ -1060,6 +1077,82 @@ describe("CronScheduler — session binding filter", () => {
   });
 });
 
+describe("CronScheduler — overlapping inline deliveries coalesce per job", () => {
+  const cronJob = (overrides: Partial<CronJob> = {}) =>
+    exampleJob({ id: "heartbeat", type: "cron", schedule: "0 */5 * * * *", ...overrides });
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("skips repeated ticks for a job while its previous inline prompt is still pending", async () => {
+    const pi = makePi();
+    const job = cronJob();
+    const scheduler = new CronScheduler(makeStorage([job]), pi, makeCtx());
+    try {
+      // Long turn is still running when the next two 5-minute ticks arrive.
+      scheduler.onBusy();
+      await (scheduler as any).dispatchJob(job);
+      await (scheduler as any).dispatchJob(job);
+      await (scheduler as any).dispatchJob(job);
+
+      expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+
+      // The terminal settle clears the pending guard, so a later tick delivers.
+      scheduler.onSettled();
+      await (scheduler as any).dispatchJob(job);
+      expect(pi.sendUserMessage).toHaveBeenCalledTimes(2);
+    } finally {
+      await scheduler.stop();
+    }
+  });
+
+  it("still allows another job's inline prompt while one job is pending", async () => {
+    const pi = makePi();
+    const a = cronJob({ id: "job-a", name: "a", prompt: "a" });
+    const b = cronJob({ id: "job-b", name: "b", prompt: "b" });
+    const scheduler = new CronScheduler(makeStorage([a, b]), pi, makeCtx());
+    try {
+      scheduler.onBusy();
+      await (scheduler as any).dispatchJob(a);
+      await (scheduler as any).dispatchJob(a);
+      await (scheduler as any).dispatchJob(b);
+
+      expect(pi.sendUserMessage).toHaveBeenCalledTimes(2);
+      expect(pi.sendUserMessage).toHaveBeenNthCalledWith(1, "a", { deliverAs: "followUp" });
+      expect(pi.sendUserMessage).toHaveBeenNthCalledWith(2, "b", { deliverAs: "followUp" });
+    } finally {
+      await scheduler.stop();
+    }
+  });
+
+  it("clears the pending guard when inline delivery throws", async () => {
+    const pi = makePi();
+    const job = cronJob();
+    const scheduler = new CronScheduler(makeStorage([job]), pi, makeCtx());
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      scheduler.onBusy();
+      pi.sendUserMessage.mockImplementationOnce(() => {
+        throw new Error("pi rejected prompt");
+      });
+      await (scheduler as any).dispatchJob(job);
+      expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+
+      scheduler.onBusy();
+      await (scheduler as any).dispatchJob(job);
+      expect(pi.sendUserMessage).toHaveBeenCalledTimes(2);
+    } finally {
+      consoleSpy.mockRestore();
+      await scheduler.stop();
+    }
+  });
+});
+
 describe("CronScheduler.validateSchedule", () => {
   it("interval: accepts valid duration, returns intervalMs", () => {
     const r = CronScheduler.validateSchedule("interval", "5m");
@@ -1259,5 +1352,338 @@ describe("formatLocal / displaySchedule", () => {
     );
     expect(displaySchedule({ type: "cron", schedule: "0 0 9 * * *" })).toBe("0 0 9 * * *");
     expect(displaySchedule({ type: "interval", schedule: "5m" })).toBe("5m");
+  });
+});
+
+describe("CronScheduler — TUI-safe log routing (#27)", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("routes an inline fire log through nothing (no console.log) when a TUI is attached", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const notify = vi.fn();
+    const job = exampleJob();
+    const scheduler = new CronScheduler(
+      makeStorage([job]),
+      makePi(),
+      makeCtx("test-session", { hasUI: true, ui: { notify } }),
+    );
+    await (scheduler as any).executeJob(job);
+
+    expect(log).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("routes a failed execution to ui.notify('error') instead of console.error when a TUI is attached", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const notify = vi.fn();
+    const pi = makePi();
+    pi.sendUserMessage.mockImplementation(() => {
+      throw new Error("send blew up");
+    });
+    const job = exampleJob();
+    const scheduler = new CronScheduler(
+      makeStorage([job]),
+      pi,
+      makeCtx("test-session", { hasUI: true, ui: { notify } }),
+    );
+    await (scheduler as any).executeJob(job);
+
+    expect(error).not.toHaveBeenCalled();
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining("Failed to execute job"), "error");
+  });
+
+  it("still logs to the console when no UI is available", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const job = exampleJob();
+    const pi = makePi();
+    pi.sendUserMessage.mockImplementation(() => {
+      throw new Error("send blew up");
+    });
+    const scheduler = new CronScheduler(makeStorage([job]), pi, makeCtx());
+    await (scheduler as any).executeJob(job);
+
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("Executing scheduled prompt"));
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("Failed to execute job"));
+  });
+
+  it("warns about a past one-shot job via ui.notify instead of console.warn", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const notify = vi.fn();
+    const job = exampleJob({ type: "once", schedule: "2020-01-01T00:00:00.000Z" });
+    const scheduler = new CronScheduler(
+      makeStorage([job]),
+      makePi(),
+      makeCtx("test-session", { hasUI: true, ui: { notify } }),
+    );
+    scheduler.start();
+
+    expect(warn).not.toHaveBeenCalled();
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining("past time"), "warning");
+    expect((scheduler as any).storage.getJob(job.id)).toMatchObject({ enabled: false, lastStatus: "error" });
+    void scheduler.stop();
+  });
+
+  it("warns about an over-limit interval via ui.notify instead of console.warn", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const notify = vi.fn();
+    const job = exampleJob({
+      type: "interval",
+      schedule: "100d",
+      intervalMs: 100 * 24 * 60 * 60 * 1000,
+    });
+    const scheduler = new CronScheduler(
+      makeStorage([job]),
+      makePi(),
+      makeCtx("test-session", { hasUI: true, ui: { notify } }),
+    );
+    scheduler.start();
+
+    expect(warn).not.toHaveBeenCalled();
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining("exceeds"), "warning");
+    expect((scheduler as any).storage.getJob(job.id)).toMatchObject({ enabled: false, lastStatus: "error" });
+    void scheduler.stop();
+  });
+});
+
+describe("CronScheduler — disableSubagents (#31)", () => {
+  beforeEach(() => {
+    mockRunSubagentOnce.mockReset();
+    mockRunSubagentOnce.mockResolvedValue({ ok: true, text: "subagent result" });
+  });
+
+  it("runs a model job inline when disableSubagents=true", async () => {
+    const job = exampleJob({ model: "haiku" });
+    const storage = makeStorage([job]);
+    const pi = makePi();
+    const scheduler = new CronScheduler(storage, pi, makeCtx(), () => ({ disableSubagents: true }));
+
+    await (scheduler as any).executeJob(job);
+
+    expect(mockRunSubagentOnce).not.toHaveBeenCalled();
+    expect(pi.sendUserMessage).toHaveBeenCalledWith("do the thing", { deliverAs: "followUp" });
+    const marker = pi.sendMessage.mock.calls[0][0];
+    expect(marker.details.mode).toBeUndefined();
+    expect(storage.getJob(job.id).runCount).toBe(1);
+  });
+
+  it("uses the subagent path when disableSubagents=false", async () => {
+    const job = exampleJob({ model: "haiku" });
+    const pi = makePi();
+    const scheduler = new CronScheduler(makeStorage([job]), pi, makeCtx(), () => ({
+      disableSubagents: false,
+    }));
+
+    await (scheduler as any).executeJob(job);
+
+    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(mockRunSubagentOnce).toHaveBeenCalledTimes(1));
+    await scheduler.stop();
+  });
+
+  it("uses the subagent path when no settings getter is supplied", async () => {
+    const job = exampleJob({ model: "haiku" });
+    const pi = makePi();
+    const scheduler = new CronScheduler(makeStorage([job]), pi, makeCtx());
+
+    await (scheduler as any).executeJob(job);
+
+    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(mockRunSubagentOnce).toHaveBeenCalledTimes(1));
+    await scheduler.stop();
+  });
+});
+
+describe("CronScheduler — store sync (#29 phase 2)", () => {
+  it("schedules a job added by another process when syncFromStorage runs", () => {
+    const storage = makeStorage();
+    const scheduler = new CronScheduler(storage, makePi(), makeCtx());
+    scheduler.start();
+    try {
+      storage.addJob(exampleJob({ id: "ext", name: "ext", type: "cron", schedule: "0 0 9 * * *" }));
+      scheduler.syncFromStorage();
+      expect(scheduler.getNextRun("ext")).not.toBeNull();
+    } finally {
+      void scheduler.stop();
+    }
+  });
+
+  it("does not schedule a foreign-session job added externally", () => {
+    const storage = makeStorage();
+    const scheduler = new CronScheduler(storage, makePi(), makeCtx("my-session"));
+    scheduler.start();
+    try {
+      storage.addJob(
+        exampleJob({ id: "ext", session: "other-session", type: "cron", schedule: "0 0 9 * * *" }),
+      );
+      scheduler.syncFromStorage();
+      expect(scheduler.getNextRun("ext")).toBeNull();
+    } finally {
+      void scheduler.stop();
+    }
+  });
+
+  it("unschedules a job removed externally", () => {
+    const storage = makeStorage([exampleJob({ id: "j1", type: "cron", schedule: "0 0 9 * * *" })]);
+    const scheduler = new CronScheduler(storage, makePi(), makeCtx());
+    scheduler.start();
+    try {
+      expect(scheduler.getNextRun("j1")).not.toBeNull();
+      storage.removeJob("j1");
+      scheduler.syncFromStorage();
+      expect(scheduler.getNextRun("j1")).toBeNull();
+    } finally {
+      void scheduler.stop();
+    }
+  });
+
+  it("unschedules a job disabled externally", () => {
+    const storage = makeStorage([exampleJob({ id: "j1", type: "cron", schedule: "0 0 9 * * *" })]);
+    const scheduler = new CronScheduler(storage, makePi(), makeCtx());
+    scheduler.start();
+    try {
+      storage.updateJob("j1", { enabled: false });
+      scheduler.syncFromStorage();
+      expect(scheduler.getNextRun("j1")).toBeNull();
+    } finally {
+      void scheduler.stop();
+    }
+  });
+
+  it("unschedules a job rebound externally to another session", () => {
+    const storage = makeStorage([exampleJob({ id: "j1", type: "cron", schedule: "0 0 9 * * *" })]);
+    const scheduler = new CronScheduler(storage, makePi(), makeCtx("my-session"));
+    scheduler.start();
+    try {
+      storage.updateJob("j1", { session: "other-session" });
+      scheduler.syncFromStorage();
+      expect(scheduler.getNextRun("j1")).toBeNull();
+    } finally {
+      void scheduler.stop();
+    }
+  });
+
+  it("keeps the armed timer when only prompt/description changed externally", () => {
+    const job = exampleJob({
+      id: "j1",
+      type: "interval",
+      schedule: "1h",
+      intervalMs: 3_600_000,
+      prompt: "old",
+    });
+    const storage = makeStorage([job]);
+    const scheduler = new CronScheduler(storage, makePi(), makeCtx());
+    scheduler.start();
+    try {
+      const nextBefore = scheduler.getNextRun("j1")!.getTime();
+      storage.updateJob("j1", { prompt: "new prompt", description: "desc" });
+      scheduler.syncFromStorage();
+      expect(scheduler.getNextRun("j1")!.getTime()).toBe(nextBefore);
+      expect((scheduler as any).scheduled.get("j1").prompt).toBe("new prompt");
+    } finally {
+      void scheduler.stop();
+    }
+  });
+
+  it("reschedules when the schedule changed externally", () => {
+    const storage = makeStorage([exampleJob({ id: "j1", type: "cron", schedule: "0 * * * * *" })]);
+    const scheduler = new CronScheduler(storage, makePi(), makeCtx());
+    scheduler.start();
+    try {
+      const before = scheduler.getNextRun("j1")!.getTime();
+      storage.updateJob("j1", { schedule: "0 0 9 * * *" });
+      scheduler.syncFromStorage();
+      const after = scheduler.getNextRun("j1")!.getTime();
+      expect(after).not.toBe(before);
+    } finally {
+      void scheduler.stop();
+    }
+  });
+
+  it("emits one cron:change update when sync applied changes, none when unchanged", () => {
+    const storage = makeStorage();
+    const pi = makePi();
+    const scheduler = new CronScheduler(storage, pi, makeCtx());
+    scheduler.start();
+    try {
+      scheduler.syncFromStorage();
+      expect(pi.events.emit).not.toHaveBeenCalled();
+
+      storage.addJob(exampleJob({ id: "ext", type: "cron", schedule: "0 0 9 * * *" }));
+      scheduler.syncFromStorage();
+      expect(pi.events.emit).toHaveBeenCalledTimes(1);
+      expect(pi.events.emit).toHaveBeenCalledWith(
+        "cron:change",
+        expect.objectContaining({ type: "update" }),
+      );
+    } finally {
+      void scheduler.stop();
+    }
+  });
+
+  it("does nothing before start()", () => {
+    const storage = makeStorage([exampleJob({ id: "j1", type: "cron", schedule: "0 0 9 * * *" })]);
+    const scheduler = new CronScheduler(storage, makePi(), makeCtx());
+    expect(() => scheduler.syncFromStorage()).not.toThrow();
+    expect(scheduler.getNextRun("j1")).toBeNull();
+  });
+
+  it("updateJob keeps the timer when only prompt changed", () => {
+    const job = exampleJob({
+      id: "j1",
+      type: "interval",
+      schedule: "1h",
+      intervalMs: 3_600_000,
+      prompt: "old",
+    });
+    const scheduler = new CronScheduler(makeStorage([job]), makePi(), makeCtx());
+    scheduler.addJob(job);
+    try {
+      const nextBefore = scheduler.getNextRun("j1")!.getTime();
+      scheduler.updateJob("j1", { ...job, prompt: "changed" });
+      expect(scheduler.getNextRun("j1")!.getTime()).toBe(nextBefore);
+    } finally {
+      void scheduler.stop();
+    }
+  });
+
+  it("updateJob reschedules when the schedule changed", () => {
+    const job = exampleJob({
+      id: "j1",
+      type: "interval",
+      schedule: "1h",
+      intervalMs: 3_600_000,
+      prompt: "old",
+    });
+    const scheduler = new CronScheduler(makeStorage([job]), makePi(), makeCtx());
+    scheduler.addJob(job);
+    try {
+      const nextBefore = scheduler.getNextRun("j1")!.getTime();
+      scheduler.updateJob("j1", { ...job, schedule: "2h", intervalMs: 7_200_000 });
+      const nextAfter = scheduler.getNextRun("j1")!.getTime();
+      expect(nextAfter).toBeGreaterThan(nextBefore);
+    } finally {
+      void scheduler.stop();
+    }
+  });
+
+  it("updateJob keeps a one-shot timer when only prompt changed", () => {
+    const job = exampleJob({
+      id: "j1",
+      type: "once",
+      schedule: new Date(Date.now() + 3_600_000).toISOString(),
+      prompt: "old",
+    });
+    const scheduler = new CronScheduler(makeStorage([job]), makePi(), makeCtx());
+    scheduler.addJob(job);
+    try {
+      const nextBefore = scheduler.getNextRun("j1")!.getTime();
+      scheduler.updateJob("j1", { ...job, prompt: "changed" });
+      expect(scheduler.getNextRun("j1")!.getTime()).toBe(nextBefore);
+    } finally {
+      void scheduler.stop();
+    }
   });
 });
