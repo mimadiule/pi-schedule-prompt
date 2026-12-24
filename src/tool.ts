@@ -7,7 +7,7 @@ import type { CronJob, CronJobType, CronToolDetails } from "./types.js";
 import { CronToolParams } from "./types.js";
 
 /**
- * Create the schedule_prompt tool definition.
+ * Create the heartbeat_prompt tool definition.
  * `getDefaultScope` is a getter so live setting toggles affect the next `add`.
  */
 export function createCronTool(
@@ -17,10 +17,11 @@ export function createCronTool(
   getSettings: () => ScheduleSettings = () => ({}),
 ): ToolDefinition<typeof CronToolParams, CronToolDetails> {
   return {
-    name: "schedule_prompt",
-    label: "Schedule Prompt",
+    name: "heartbeat_prompt",
+    label: "Heartbeat Prompt",
     description:
       "Schedule a prompt to run later, triggered by time or by user inactivity. Use it when the user wants something to happen at a time ('every morning', 'in 10 minutes', 'at 5pm') or after they have been inactive ('if I'm away for 15 minutes'). To do work now or in parallel, do it directly instead of scheduling it a few seconds out.\n" +
+      "This tool is provided by the omp-heartbeat extension (formerly schedule_prompt). Call it directly for scheduling, reminders, deferrals, and idle tasks (action='list' to inspect jobs, action='add' to create one); do not inspect project files to learn how to use it.\n" +
       "IMPORTANT: action='add' requires 'schedule' and 'prompt', and 'type' must match the schedule's format: 'cron' (default) takes a 6-field cron expression ('0 0 9 * * *' = 9am daily); 'once' takes a relative time ('+10m') or ISO timestamp; 'interval' and 'idle' take a duration ('5m').\n" +
       "When a job fires without 'model', its prompt arrives in this chat as a user message for you to act on. With 'model', it runs in a separate session that cannot see this chat. Jobs fire only while pi is running. You cannot add jobs while a scheduled prompt is among the last few messages of this chat (prevents loops); ask the user to retry after the next exchange.\n" +
       "Scope: 'session' binds the job to this pi session; 'workdir' lets every pi in this cwd schedule it. Non-idle workdir jobs are singleton only when singleton=true (or the defaultSingleton setting is on): sessions race through claim files so each due time fires once. Without singleton, every session fires duplicates; singletonPreferTui=false drops the brief TUI preference window.\n" +

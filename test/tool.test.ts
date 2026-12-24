@@ -87,7 +87,7 @@ function exampleJob(overrides: Partial<CronJob> = {}): CronJob {
   };
 }
 
-describe("schedule_prompt — notify behavior", () => {
+describe("heartbeat_prompt — notify behavior", () => {
   describe("add", () => {
     it("accepts notify=true without model (no-op for inline jobs)", async () => {
       const { tool } = buildTool();
@@ -241,7 +241,7 @@ describe("schedule_prompt — notify behavior", () => {
   });
 });
 
-describe("schedule_prompt — update resolves relative time on schedule (T17)", () => {
+describe("heartbeat_prompt — update resolves relative time on schedule (T17)", () => {
   it("accepts schedule='+5m' on update for a once job (resolves to ISO)", async () => {
     const { tool, storage } = buildTool([
       exampleJob({ id: "j6", type: "once", schedule: "2099-01-01T00:00:00.000Z" }),
@@ -281,7 +281,7 @@ describe("schedule_prompt — update resolves relative time on schedule (T17)", 
   });
 });
 
-describe("schedule_prompt — session binding", () => {
+describe("heartbeat_prompt — session binding", () => {
   it("add with default scope ('session') stamps session = current sessionId", async () => {
     const { tool, storage } = buildTool([], () => "session");
     const result = await tool.execute(
@@ -349,7 +349,7 @@ describe("schedule_prompt — session binding", () => {
   });
 });
 
-describe("schedule_prompt — extensions/skills", () => {
+describe("heartbeat_prompt — extensions/skills", () => {
   describe("add", () => {
     it("accepts extensions=true and stores it on the job", async () => {
       const { tool } = buildTool();
@@ -489,7 +489,7 @@ describe("schedule_prompt — extensions/skills", () => {
   });
 });
 
-describe("schedule_prompt — idle jobs", () => {
+describe("heartbeat_prompt — idle jobs", () => {
   it("add with type='idle' stores the duration and intervalMs", async () => {
     const { tool, storage } = buildTool();
     const result = await tool.execute(
@@ -518,7 +518,7 @@ describe("schedule_prompt — idle jobs", () => {
   });
 });
 
-describe("schedule_prompt — update rename", () => {
+describe("heartbeat_prompt — update rename", () => {
   it("rejects renaming a job to another job's name", async () => {
     const { tool, storage } = buildTool([
       exampleJob({ id: "a000000001", name: "first" }),
@@ -548,7 +548,7 @@ describe("schedule_prompt — update rename", () => {
   });
 });
 
-describe("schedule_prompt — disableSubagents (#31)", () => {
+describe("heartbeat_prompt — disableSubagents (#31)", () => {
   it("rejects add with model when subagents are disabled", async () => {
     const { tool, storage } = buildTool([], () => "session", () => ({ disableSubagents: true }));
     const result = await tool.execute(
@@ -623,7 +623,7 @@ describe("schedule_prompt — disableSubagents (#31)", () => {
   });
 });
 
-describe("schedule_prompt — scope and singleton (#29 phase 3)", () => {
+describe("heartbeat_prompt — scope and singleton (#29 phase 3)", () => {
   it("add singleton forces workdir scope even when default scope is session", async () => {
     const { tool, storage } = buildTool([], () => "session");
     const result = await tool.execute(

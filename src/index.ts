@@ -2,7 +2,7 @@
  * pi-schedule-prompt — A pi extension for scheduling agent prompts
  *
  * Provides:
- * - A `schedule_prompt` tool for managing scheduled prompts
+ * - A `heartbeat_prompt` tool for managing scheduled prompts
  * - A widget displaying all scheduled prompts with status
  * - /schedule-prompt command for interactive management
  * - Persistence: jobs in <agentDir>/schedule-prompts/projects/<sha256(cwd)>.json; settings in
@@ -114,6 +114,17 @@ export default async function (pi: ExtensionAPI) {
     () => settings,
   );
   pi.registerTool(tool);
+
+  // Tell the model the heartbeat tool is already mounted so it does not
+  // mistake it for a CLI command or go looking through project files.
+  const USAGE_HINT =
+    "The omp-heartbeat extension is loaded with the `heartbeat_prompt` tool. " +
+    "`heartbeat_prompt` is a registered tool, not a shell command (never run `heartbeat_prompt --help`, `which`, or `omp plugin list` for it). " +
+    "When the user asks about heartbeat, scheduled prompts, reminders, deferrals, or idle tasks, use the `heartbeat_prompt` tool directly: action='list' to inspect jobs, action='add' to schedule one.";
+  pi.on("before_agent_start", async (event) => {
+    if (event.systemPrompt.some((part) => part.includes("The omp-heartbeat extension is loaded"))) return;
+    return { systemPrompt: [...event.systemPrompt, USAGE_HINT] };
+  });
 
   // --- Session initialization ---
 

@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1-mimi.4] - 2026-12-24
+
+### Changed
+- Renamed the tool from `schedule_prompt` to `heartbeat_prompt` so the heartbeat extension is easier to identify. The description and a `before_agent_start` system-prompt hint now state the tool belongs to omp-heartbeat, is a registered tool (not a shell command), and should be called directly without inspecting project files.
+
 ## [0.5.1-mimi.3] - 2026-12-24
 
 ### Changed

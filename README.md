@@ -10,7 +10,7 @@ This is the omp port of [pi-schedule-prompt](https://github.com/tintinweb/pi-sch
 
 > **Status:** omp port with passing lifecycle and integration tests. Natural language scheduling with cron expressions, intervals, relative time, idle triggers, and one-shot timers.
 >
-> **mimi fork:** `0.5.1-mimi.3` (based on upstream 0.5.1, maintained at [mimadiule/omp-heartbeat](https://github.com/mimadiule/omp-heartbeat)). Install the fork release with `omp install npm:omp-heartbeat@0.5.1-mimi.3` (or `omp install npm:omp-heartbeat` once the `latest` dist-tag points here).
+> **mimi fork:** `0.5.1-mimi.4` (based on upstream 0.5.1, maintained at [mimadiule/omp-heartbeat](https://github.com/mimadiule/omp-heartbeat)). Install the fork release with `omp install npm:omp-heartbeat@0.5.1-mimi.4` (or `omp install npm:omp-heartbeat` once the `latest` dist-tag points here).
 
 ## Why omp-heartbeat (vs upstream pi-schedule-prompt)
 
@@ -31,7 +31,7 @@ Schedule future prompts with natural language:
 
 ## Features
 
-### Core `schedule_prompt` Tool
+### Core `heartbeat_prompt` Tool
 
 - **Natural language scheduling**: "schedule X in 5 minutes", "every hour do Y"
 - **Multiple formats**: Cron expressions, intervals, ISO timestamps, relative time (+5m, +1h)
@@ -118,12 +118,12 @@ Then run `omp` normally; the extension auto-discovers via the `omp.extensions` m
 
 ### LLM-driven (automatic)
 
-The agent automatically uses `schedule_prompt` when you want to schedule, defer, or be reminded:
+The agent automatically uses `heartbeat_prompt` when you want to schedule, defer, or be reminded:
 
 ```
 You: Remind me to check the deployment logs in 10 minutes
 
-Agent: [calls schedule_prompt with schedule="+10m", prompt="check the deployment logs"]
+Agent: [calls heartbeat_prompt with schedule="+10m", prompt="check the deployment logs"]
 ✓ Scheduled job "abc123" to run in 10 minutes
 ```
 
@@ -143,7 +143,7 @@ The widget displays below your editor (only when jobs exist):
 - **Jobs** — full-screen overlay listing every scheduled prompt in this cwd. Your session's jobs are at the top; jobs bound to other sessions render read-only below. Hotkeys: `↑`/`↓` select, `a` add (opens the input series — name/type/schedule/prompt/scope/singleton/confirm), `t` toggle enabled, `s` toggle scope (session-bound ↔ workdir, shared with all omp sessions in this project), `g` toggle singleton for shared non-idle jobs, `x` remove (with `y/n` confirm), `c` cleanup all disabled jobs, `q`/`esc` close.
 - **Settings** — widget visibility, the default scope for new jobs (`Bind new jobs to session: yes/no`), and `Disable subagent runs (all jobs inline): yes/no`. Persists across sessions. The file also supports `defaultSingleton` and `defaultSingletonPreferTui` defaults for new workdir jobs.
 
-### Tool Parameters (`schedule_prompt`)
+### Tool Parameters (`heartbeat_prompt`)
 
 | Param | Type | Required | Description |
 |-------|------|----------|-------------|
@@ -344,7 +344,7 @@ src/
   settings.ts       # Settings persistence (global + project, project overrides)
   scheduler.ts      # Core scheduling engine with croner, signature-aware sync, inline coalescing
   subagent.ts       # Lightweight in-process agent runner (per-task model)
-  tool.ts           # schedule_prompt tool definition
+  tool.ts           # heartbeat_prompt tool definition
   ui/
     cron-widget.ts  # Live status widget below editor
     jobs-view.ts    # Jobs overlay (scope/singleton toggles, cleanup)
