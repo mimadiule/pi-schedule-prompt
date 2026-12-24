@@ -31,3 +31,5 @@ Thumbs.db
 .pi/
 .claude/
 .github/
+# Lifecycle integration test temp dirs
+.tmp-lifecycle-*/

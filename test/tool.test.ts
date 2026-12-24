@@ -1,5 +1,16 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createCronTool } from "../src/tool.js";
+
+vi.mock("@oh-my-pi/pi-coding-agent", () => ({
+  getAgentDir: () => process.env.PI_CODING_AGENT_DIR ?? "/tmp/agent",
+  SessionManager: { inMemory: vi.fn(() => ({ getSessionId: () => "test" })) },
+}));
+vi.mock("@oh-my-pi/pi-utils", () => ({ CONFIG_DIR_NAME: ".omp" }));
+vi.mock("@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-coding-agent-shim", () => ({
+  createAgentSession: vi.fn(),
+  DefaultResourceLoader: vi.fn(),
+  SettingsManager: { create: vi.fn() },
+}));
 import type { CronJob } from "../src/types.js";
 
 // Minimal in-memory CronStorage stand-in: implements just the surface the tool calls.

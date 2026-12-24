@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Renamed the omp port to `omp-heartbeat` and switched the package manifest to the `omp` extension key.
+- Documented omp-specific runtime, storage, UI and lifecycle behavior in the README.
+
 ## [0.5.1] - 2026-11-16
 
 ### Added

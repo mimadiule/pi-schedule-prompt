@@ -1,17 +1,22 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadSettings, saveSettings } from "../src/settings.js";
 
-// loadSettings reads from <agentDir>/<file> + <cwd>/.pi/<file>; we only set
+vi.mock("@oh-my-pi/pi-coding-agent", () => ({
+  getAgentDir: () => process.env.PI_CODING_AGENT_DIR ?? "/tmp/agent",
+}));
+vi.mock("@oh-my-pi/pi-utils", () => ({ CONFIG_DIR_NAME: ".omp" }));
+
+// loadSettings reads from <agentDir>/<file> + <cwd>/.omp/<file>; we only set
 // the project-local file in these tests, which is enough to exercise sanitize.
 describe("ScheduleSettings — sanitize", () => {
   let cwd: string;
 
   beforeEach(() => {
     cwd = mkdtempSync(join(tmpdir(), "pi-schedule-settings-"));
-    mkdirSync(join(cwd, ".pi"), { recursive: true });
+    mkdirSync(join(cwd, ".omp"), { recursive: true });
   });
 
   afterEach(() => {
@@ -20,7 +25,7 @@ describe("ScheduleSettings — sanitize", () => {
 
   function writeProjectSettings(raw: unknown) {
     writeFileSync(
-      join(cwd, ".pi", "schedule-prompts-settings.json"),
+      join(cwd, ".omp", "schedule-prompts-settings.json"),
       JSON.stringify(raw),
       "utf-8",
     );
@@ -59,7 +64,7 @@ describe("saveSettings — partial update", () => {
 
   beforeEach(() => {
     cwd = mkdtempSync(join(tmpdir(), "pi-schedule-settings-"));
-    mkdirSync(join(cwd, ".pi"), { recursive: true });
+    mkdirSync(join(cwd, ".omp"), { recursive: true });
   });
 
   afterEach(() => {
@@ -67,7 +72,7 @@ describe("saveSettings — partial update", () => {
   });
 
   function readProjectFile(): Record<string, unknown> {
-    return JSON.parse(readFileSync(join(cwd, ".pi", "schedule-prompts-settings.json"), "utf-8"));
+    return JSON.parse(readFileSync(join(cwd, ".omp", "schedule-prompts-settings.json"), "utf-8"));
   }
 
   it("creates the project file when none exists, with only the changed field", () => {
@@ -107,13 +112,13 @@ describe("ScheduleSettings — agent dir and project trust", () => {
     agentDir = mkdtempSync(join(tmpdir(), "pi-schedule-agent-"));
     cwd = mkdtempSync(join(tmpdir(), "pi-schedule-settings-"));
     process.env.PI_CODING_AGENT_DIR = agentDir;
-    mkdirSync(join(cwd, ".pi"), { recursive: true });
+    mkdirSync(join(cwd, ".omp"), { recursive: true });
     writeFileSync(
       join(agentDir, "schedule-prompts-settings.json"),
       JSON.stringify({ widgetVisible: false, defaultJobScope: "session" }),
     );
     writeFileSync(
-      join(cwd, ".pi", "schedule-prompts-settings.json"),
+      join(cwd, ".omp", "schedule-prompts-settings.json"),
       JSON.stringify({ defaultJobScope: "workdir" }),
     );
   });
@@ -136,7 +141,7 @@ describe("ScheduleSettings — agent dir and project trust", () => {
   it("does not write the project file when the project is not trusted", () => {
     expect(saveSettings(cwd, { widgetVisible: true }, false)).toBe(false);
     expect(
-      JSON.parse(readFileSync(join(cwd, ".pi", "schedule-prompts-settings.json"), "utf-8")),
+      JSON.parse(readFileSync(join(cwd, ".omp", "schedule-prompts-settings.json"), "utf-8")),
     ).toEqual({ defaultJobScope: "workdir" });
   });
 });

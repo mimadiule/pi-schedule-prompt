@@ -8,7 +8,11 @@ import {
 
 // Mock the pi-coding-agent module for runSubagentOnce tests
 // Must be at file scope — vitest hoists vi.mock to the top automatically.
-vi.mock("@earendil-works/pi-coding-agent", () => ({
+vi.mock("@oh-my-pi/pi-coding-agent", () => ({
+  getAgentDir: vi.fn(() => "/tmp/agent-dir"),
+  SessionManager: { inMemory: vi.fn(() => ({ getSessionId: () => "test" })) },
+}));
+vi.mock("@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-coding-agent-shim", () => ({
   createAgentSession: vi.fn(),
   // Instantiated via `new DefaultResourceLoader(...)`, so the mock must be a
   // constructable function expression — an arrow function can't be `new`-ed.
@@ -16,12 +20,13 @@ vi.mock("@earendil-works/pi-coding-agent", () => ({
   DefaultResourceLoader: vi.fn(function () {
     return { reload: vi.fn().mockResolvedValue(undefined) };
   }),
-  getAgentDir: vi.fn(() => "/tmp/agent-dir"),
-  SessionManager: { inMemory: vi.fn(() => ({ getSessionId: () => "test" })) },
   SettingsManager: { create: vi.fn(() => ({})) },
 }));
 
-import { createAgentSession, DefaultResourceLoader } from "@earendil-works/pi-coding-agent";
+import {
+  createAgentSession,
+  DefaultResourceLoader,
+} from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-coding-agent-shim";
 
 const mockCreateAgentSession = vi.mocked(createAgentSession);
 const mockDefaultResourceLoader = vi.mocked(DefaultResourceLoader);
@@ -230,7 +235,7 @@ describe("runSubagentOnce", () => {
     } as any;
   }
 
-  it("default: creates subagent with noExtensions=true, noSkills=true, tools=DEFAULT_TOOL_NAMES, no bindExtensions", async () => {
+  it("default: creates subagent with noExtensions=true, noSkills=true, tools=DEFAULT_TOOL_NAMES, no tool restriction", async () => {
     const fakeSession = makeFakeSession();
     mockCreateAgentSession.mockResolvedValue({ session: fakeSession });
 
@@ -245,13 +250,14 @@ describe("runSubagentOnce", () => {
 
     // Check createAgentSession was called with tools: DEFAULT_TOOL_NAMES
     const sessionOptions = mockCreateAgentSession.mock.calls[0][0];
-    expect(sessionOptions.tools).toEqual(["bash", "read", "edit", "write", "grep", "find", "ls"]);
+    expect(sessionOptions.toolNames).toEqual(["bash", "read", "edit", "write", "grep", "find", "ls"]);
+    expect(sessionOptions.restrictToolNames).toBe(true);
 
     // bindExtensions should NOT have been called
     expect(fakeSession.bindExtensions).not.toHaveBeenCalled();
   });
 
-  it("extensions:true: sets noExtensions=false, noSkills=true, tools=undefined, calls bindExtensions", async () => {
+  it("extensions:true: sets noExtensions=false, noSkills=true, tools=undefined, no tool restriction", async () => {
     const fakeSession = makeFakeSession();
     mockCreateAgentSession.mockResolvedValue({ session: fakeSession });
 
@@ -268,13 +274,11 @@ describe("runSubagentOnce", () => {
 
     // Check createAgentSession was called with tools: undefined
     const sessionOptions = mockCreateAgentSession.mock.calls[0][0];
-    expect(sessionOptions.tools).toBeUndefined();
+    expect(sessionOptions.toolNames).toBeUndefined();
 
-    // bindExtensions should have been called
-    expect(fakeSession.bindExtensions).toHaveBeenCalledTimes(1);
   });
 
-  it("skills:true: sets noExtensions=true, noSkills=false, tools=DEFAULT_TOOL_NAMES, no bindExtensions", async () => {
+  it("skills:true: sets noExtensions=true, noSkills=false, tools=DEFAULT_TOOL_NAMES, no tool restriction", async () => {
     const fakeSession = makeFakeSession();
     mockCreateAgentSession.mockResolvedValue({ session: fakeSession });
 
@@ -291,13 +295,14 @@ describe("runSubagentOnce", () => {
 
     // Check createAgentSession was called with tools: DEFAULT_TOOL_NAMES
     const sessionOptions = mockCreateAgentSession.mock.calls[0][0];
-    expect(sessionOptions.tools).toEqual(["bash", "read", "edit", "write", "grep", "find", "ls"]);
+    expect(sessionOptions.toolNames).toEqual(["bash", "read", "edit", "write", "grep", "find", "ls"]);
+    expect(sessionOptions.restrictToolNames).toBe(true);
 
     // bindExtensions should NOT have been called
     expect(fakeSession.bindExtensions).not.toHaveBeenCalled();
   });
 
-  it("extensions:true + skills:true: sets noExtensions=false, noSkills=false, tools=undefined, calls bindExtensions", async () => {
+  it("extensions:true + skills:true: sets noExtensions=false, noSkills=false, tools=undefined, no tool restriction", async () => {
     const fakeSession = makeFakeSession();
     mockCreateAgentSession.mockResolvedValue({ session: fakeSession });
 
@@ -315,13 +320,11 @@ describe("runSubagentOnce", () => {
 
     // Check createAgentSession was called with tools: undefined
     const sessionOptions = mockCreateAgentSession.mock.calls[0][0];
-    expect(sessionOptions.tools).toBeUndefined();
+    expect(sessionOptions.toolNames).toBeUndefined();
 
-    // bindExtensions should have been called
-    expect(fakeSession.bindExtensions).toHaveBeenCalledTimes(1);
   });
 
-  it("extensions:[\"pkg\"]: filters extensions, sets noExtensions=false, tools=undefined, calls bindExtensions", async () => {
+  it("extensions:[\"pkg\"]: filters extensions, sets noExtensions=false, tools=undefined, no tool restriction", async () => {
     const fakeSession = makeFakeSession();
     mockCreateAgentSession.mockResolvedValue({ session: fakeSession });
 
@@ -344,9 +347,8 @@ describe("runSubagentOnce", () => {
     expect(filtered.extensions.map((e: { path: string }) => e.path)).toEqual(["npm:pi-telegram"]);
 
     const sessionOptions = mockCreateAgentSession.mock.calls[0][0];
-    expect(sessionOptions.tools).toBeUndefined();
+    expect(sessionOptions.toolNames).toBeUndefined();
 
-    expect(fakeSession.bindExtensions).toHaveBeenCalledTimes(1);
   });
 
   it("skills:[\"git\"]: filters skills, sets noSkills=false", async () => {
@@ -406,71 +408,34 @@ describe("runSubagentOnce", () => {
     expect(loaderOptions.extensionsOverride).toBeUndefined();
 
     const sessionOptions = mockCreateAgentSession.mock.calls[0][0];
-    expect(sessionOptions.tools).toEqual(["bash", "read", "edit", "write", "grep", "find", "ls"]);
+    expect(sessionOptions.toolNames).toEqual(["bash", "read", "edit", "write", "grep", "find", "ls"]);
+    expect(sessionOptions.restrictToolNames).toBe(true);
 
     expect(fakeSession.bindExtensions).not.toHaveBeenCalled();
   });
 
-  it("passes the parent session's ModelRuntime (pi >=0.80.8 ignores modelRegistry)", async () => {
+  it("passes the parent session's modelRegistry to createAgentSession", async () => {
     const fakeSession = makeFakeSession();
     mockCreateAgentSession.mockResolvedValue({ session: fakeSession });
-    const parentRuntime = {
-      getAuth: vi.fn(),
-      getModel: vi.fn(),
-      hasConfiguredAuth: vi.fn(),
-      registerProvider: vi.fn(),
-    };
     const ctx = makeCtx();
-    ctx.modelRegistry.runtime = parentRuntime;
 
     const result = await runSubagentOnce(ctx, "test prompt", MODELS[0].id);
 
     expect(result.ok).toBe(true);
-    const sessionOptions = mockCreateAgentSession.mock.calls[0][0];
-    expect(sessionOptions.modelRuntime).toBe(parentRuntime);
-    expect(sessionOptions).not.toHaveProperty("modelRegistry");
+    expect(mockCreateAgentSession.mock.calls[0][0].modelRegistry).toBe(ctx.modelRegistry);
   });
 
-  it("leaves modelRuntime undefined when the registry exposes no runtime, so pi builds its default", async () => {
-    const fakeSession = makeFakeSession();
-    mockCreateAgentSession.mockResolvedValue({ session: fakeSession });
-
-    const result = await runSubagentOnce(makeCtx(), "test prompt", MODELS[0].id);
-
-    expect(result.ok).toBe(true);
-    const sessionOptions = mockCreateAgentSession.mock.calls[0][0];
-    expect(sessionOptions.modelRuntime).toBeUndefined();
-    expect(sessionOptions).not.toHaveProperty("modelRegistry");
-  });
-
-  it("does not share the parent runtime when extensions are loaded", async () => {
+  it("passes the parent modelRegistry even when subagent extensions are loaded", async () => {
     const fakeSession = makeFakeSession();
     mockCreateAgentSession.mockResolvedValue({ session: fakeSession });
     const ctx = makeCtx();
-    ctx.modelRegistry.runtime = {
-      getAuth: vi.fn(),
-      getModel: vi.fn(),
-      hasConfiguredAuth: vi.fn(),
-      registerProvider: vi.fn(),
-    };
 
     const result = await runSubagentOnce(ctx, "test prompt", MODELS[0].id, undefined, {
       extensions: true,
     });
 
     expect(result.ok).toBe(true);
-    expect(mockCreateAgentSession.mock.calls[0][0].modelRuntime).toBeUndefined();
-  });
-
-  it("rejects a runtime-shaped object missing core ModelRuntime methods", async () => {
-    const fakeSession = makeFakeSession();
-    mockCreateAgentSession.mockResolvedValue({ session: fakeSession });
-    const ctx = makeCtx();
-    ctx.modelRegistry.runtime = { getAuth: vi.fn() };
-
-    await runSubagentOnce(ctx, "test prompt", MODELS[0].id);
-
-    expect(mockCreateAgentSession.mock.calls[0][0].modelRuntime).toBeUndefined();
+    expect(mockCreateAgentSession.mock.calls[0][0].modelRegistry).toBe(ctx.modelRegistry);
   });
 
   it("disposes the subagent session after a successful run", async () => {
@@ -493,37 +458,42 @@ describe("runSubagentOnce", () => {
     expect(fakeSession.dispose).toHaveBeenCalledTimes(1);
   });
 
-  it("emits session_shutdown to subagent extensions before disposing", async () => {
+  it("awaits session disposal so omp's shutdown cleanup completes first", async () => {
     const fakeSession = makeFakeSession();
+    let finishDispose!: () => void;
+    fakeSession.dispose.mockReturnValue(
+      new Promise<void>((resolve) => {
+        finishDispose = resolve;
+      }),
+    );
     mockCreateAgentSession.mockResolvedValue({ session: fakeSession });
 
-    await runSubagentOnce(makeCtx(), "test prompt", MODELS[0].id, undefined, { extensions: true });
-
-    expect(fakeSession.extensionRunner.emit).toHaveBeenCalledWith({
-      type: "session_shutdown",
-      reason: "quit",
+    let settled = false;
+    const pending = runSubagentOnce(makeCtx(), "test prompt", MODELS[0].id, undefined, {
+      extensions: true,
+    }).then((r) => {
+      settled = true;
+      return r;
     });
-    const emitOrder = fakeSession.extensionRunner.emit.mock.invocationCallOrder[0];
-    const disposeOrder = fakeSession.dispose.mock.invocationCallOrder[0];
-    expect(emitOrder).toBeLessThan(disposeOrder);
+    await vi.waitFor(() => expect(fakeSession.dispose).toHaveBeenCalledTimes(1));
+    expect(settled).toBe(false);
+    finishDispose();
+
+    await expect(pending).resolves.toEqual({ ok: true, text: "" });
   });
 
-  it("does not emit session_shutdown when no extensions are loaded", async () => {
+  it("disposes the session even when no extensions are loaded", async () => {
     const fakeSession = makeFakeSession();
     mockCreateAgentSession.mockResolvedValue({ session: fakeSession });
 
     await runSubagentOnce(makeCtx(), "test prompt", MODELS[0].id);
 
-    expect(fakeSession.extensionRunner.emit).not.toHaveBeenCalled();
     expect(fakeSession.dispose).toHaveBeenCalledTimes(1);
   });
 
   it("keeps a successful result when teardown throws", async () => {
     const fakeSession = makeFakeSession();
-    fakeSession.dispose.mockImplementation(() => {
-      throw new Error("dispose failed");
-    });
-    fakeSession.extensionRunner.emit.mockRejectedValue(new Error("shutdown failed"));
+    fakeSession.dispose.mockRejectedValue(new Error("dispose failed"));
     fakeSession.messages = [{ role: "assistant", content: [{ type: "text", text: "done" }] }] as any;
     mockCreateAgentSession.mockResolvedValue({ session: fakeSession });
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -553,7 +523,7 @@ describe("runSubagentOnce", () => {
     vi.useFakeTimers();
     try {
       const fakeSession = makeFakeSession();
-      fakeSession.extensionRunner.emit.mockReturnValue(new Promise(() => {}));
+      fakeSession.dispose.mockReturnValue(new Promise(() => {}));
       fakeSession.messages = [{ role: "assistant", content: [{ type: "text", text: "done" }] }] as any;
       mockCreateAgentSession.mockResolvedValue({ session: fakeSession });
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});

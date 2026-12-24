@@ -1,12 +1,25 @@
-# pi-schedule-prompt
+# omp-heartbeat
 
-A "Heartbeat" like prompt scheduling [Pi](https://pi.dev) extension that allows the Agent to self-schedule future prompts to execute at specific times or intervals - for reminders, deferred tasks, and recurring automation.
+A "Heartbeat" style prompt scheduling extension for [omp](https://github.com/can1357/oh-my-pi) (Oh My Pi). It lets the agent schedule future prompts for reminders, deferred tasks, and recurring automation, or run them in the background in a separate agent session.
+
+This is the omp port of [pi-schedule-prompt](https://github.com/tintinweb/pi-schedule-prompt). It is **not** a drop-in pi extension: it imports the `@oh-my-pi/*` runtime and uses omp's extension lifecycle, UI and agent APIs.
 
 <img width="600"  alt="image" src="https://github.com/tintinweb/pi-schedule-prompt/raw/master/media/screenshot.png" />
 
 <https://github.com/user-attachments/assets/8c723cc4-cf3e-4b6a-abf5-85d4f46c73ba>
 
-> **Status:** Production-ready. Natural language scheduling with cron expressions, intervals, relative time, and one-shot timers.
+> **Status:** omp port with passing lifecycle and integration tests. Natural language scheduling with cron expressions, intervals, relative time, idle triggers, and one-shot timers.
+
+## Why omp-heartbeat (vs upstream pi-schedule-prompt)
+
+| Area | omp-heartbeat |
+|------|---------------|
+| Runtime | Built for omp `19.8.x` (`@oh-my-pi/pi-coding-agent`, `@oh-my-pi/pi-ai`, `@oh-my-pi/pi-tui`) |
+| Storage | omp agent dir (`~/.omp/agent`, or `$PI_CODING_AGENT_DIR`) and project `.omp/` files; legacy `.pi/schedule-prompts.json` is imported once |
+| Lifecycle | Uses omp `agent_end` settle semantics (`willContinue`), emits `session_start` for SDK subagent sessions, and relies on omp `session.dispose()` for `session_shutdown` cleanup |
+| UI | Uses omp `ctx.ui.setWidget` string lines plus `setStatus`; `/schedule-prompt` works in the omp TUI and RPC host |
+| Limits | Optional `maxRuns` cap disables a job automatically after N executions |
+| Background jobs | Per-task `model` runs in a fresh omp agent session; optional `notify`, `extensions`, and `skills` control what it can access |
 
 Schedule future prompts with natural language:
 
@@ -59,7 +72,7 @@ Get prompted to do something once at a specific time:
 "remind me tomorrow at 9am to follow up on the issue"
 ```
 
-### Enhanced Pi Features
+### Features
 
 - ✓ **Live widget** below editor showing active schedules (auto-hides when empty)
 - ✓ **Human-readable display**: "every minute", "daily at 9:00" instead of raw cron expressions
@@ -74,27 +87,28 @@ Get prompted to do something once at a specific time:
 **Option A — Install from npm:**
 
 ```bash
-pi install npm:pi-schedule-prompt
+omp install npm:omp-heartbeat
 ```
 
 **Option B — Load directly (dev):**
 
 ```bash
-npm --prefix /path/to/pi-schedule-prompt install
-pi -e /path/to/pi-schedule-prompt/src/index.ts
+cd /path/to/omp-heartbeat
+npm install
+omp -e ./src/index.ts
 ```
 
 **Option C — Install from local folder:**
 
 ```bash
-cd /path/to/pi-schedule-prompt
+cd /path/to/omp-heartbeat
 npm install
-pi install .
+omp install .
 ```
 
-Pi does not install dependencies for local-path packages. Run `npm install` in the
+omp does not install dependencies for local-path packages. Run `npm install` in the
 package directory before loading it, and again whenever its dependencies change.
-Then run `pi` normally; the extension auto-discovers.
+Then run `omp` normally; the extension auto-discovers via the `omp.extensions` manifest.
 
 ## Usage
 
@@ -122,7 +136,7 @@ The widget displays below your editor (only when jobs exist):
 
 `/schedule-prompt` opens a two-item menu:
 
-- **Jobs** — full-screen overlay listing every scheduled prompt in this cwd. Your session's jobs are at the top; jobs bound to other sessions render read-only below. Hotkeys: `↑`/`↓` select, `a` add (opens the input series — name/type/schedule/prompt/scope/confirm), `t` toggle enabled, `s` toggle scope (session-bound ↔ shared with all pi sessions in this project), `x` remove (with `y/n` confirm), `c` cleanup all disabled jobs, `q`/`esc` close.
+- **Jobs** — full-screen overlay listing every scheduled prompt in this cwd. Your session's jobs are at the top; jobs bound to other sessions render read-only below. Hotkeys: `↑`/`↓` select, `a` add (opens the input series — name/type/schedule/prompt/scope/confirm), `t` toggle enabled, `s` toggle scope (session-bound ↔ shared with all omp sessions in this project), `x` remove (with `y/n` confirm), `c` cleanup all disabled jobs, `q`/`esc` close.
 - **Settings** — widget visibility and the default scope for new jobs (`Bind new jobs to session: yes/no`). Persists across sessions.
 
 ### Tool Parameters (`schedule_prompt`)
@@ -140,6 +154,7 @@ The widget displays below your editor (only when jobs exist):
 | `notify` | boolean | no | Subagent-only. If `true`, the parent agent is woken to react to the subagent's result. Default `false` (result shown in chat, parent not interrupted). No-op for inline (no-model) jobs — the prompt itself already wakes the parent. Recommended only for low-frequency jobs |
 | `extensions` | boolean or string[] | no | Subagent-only. If `true`, loads all registered extensions; an array of package names loads only those. Unset or empty array = none (default). Enabling extensions also grants the subagent the full builtin toolset (not just the default read/write/bash set) — required for extension-provided tools to activate. No-op for inline (no-model) jobs |
 | `skills` | boolean or string[] | no | Subagent-only. If `true`, loads all skills; an array of skill names loads only those. Unset or empty array = none (default). No-op for inline (no-model) jobs |
+| `maxRuns` | positive integer | no | Optional cap on total executions. Once `runCount` reaches this value the job disables itself automatically |
 
 ### Schedule Formats
 
@@ -179,18 +194,18 @@ Times are displayed in local time with their UTC offset. Cron expressions fire i
 
 **Storage:**
 
-- Job data: `<agentDir>/schedule-prompts/projects/<key>.json`, one file per project (atomic writes, auto-created). `<agentDir>` is pi's agent directory: `$PI_CODING_AGENT_DIR` if set, else `~/.pi/agent`, so each pi profile has its own jobs. `<key>` is the SHA-256 of the project's real path; the file's `cwd` field names the project.
-- Settings: two-layer config — `<agentDir>/schedule-prompts-settings.json` (global, hand-edited defaults) and `<cwd>/.pi/schedule-prompts-settings.json` (project, written by the UI). Project overrides global on load. The project file is read and written only when pi trusts the project.
-- Upgrading from 0.4.x: when pi trusts the project, its old `<cwd>/.pi/schedule-prompts.json` is merged into the new store once and left in place as a backup. While the project is untrusted it is not imported, and pi shows a warning; it is imported once you trust the project.
-- Trust follows pi's own decision (`ctx.isProjectTrusted()`). pi asks only when `.pi/` contains one of its protected files (`settings.json`, `mcp.json`, `extensions`, …), so a project whose `.pi/` holds only this extension's files is trusted automatically unless you saved "do not trust" for it with `/trust`. Review a cloned repo's `.pi/schedule-prompts.json` before opening pi there.
+- Job data: `<agentDir>/schedule-prompts/projects/<key>.json`, one file per project (atomic writes, auto-created). `<agentDir>` is omp's agent directory: `$PI_CODING_AGENT_DIR` if set, else `~/.omp/agent`, so each omp profile has its own jobs. `<key>` is the SHA-256 of the project's real path; the file's `cwd` field names the project.
+- Settings: two-layer config — `<agentDir>/schedule-prompts-settings.json` (global, hand-edited defaults) and `<cwd>/.omp/schedule-prompts-settings.json` (project, written by the UI). Project overrides global on load. The project file is read and written only when omp trusts the project.
+- Upgrading from pi-schedule-prompt 0.4.x: when omp trusts the project, its old `<cwd>/.pi/schedule-prompts.json` is merged into the new store once and left in place as a backup. While the project is untrusted it is not imported, and omp shows a warning; it is imported once you trust the project.
+- Trust follows omp's own decision (`ctx.isProjectTrusted()`). omp asks only when `.omp/` (or the legacy `.pi/`) contains one of its protected files (`settings.json`, `mcp.json`, `extensions`, …), so a project whose config dir holds only this extension's files is trusted automatically unless you saved "do not trust" for it with `/trust`. Review a cloned repo's `.pi/schedule-prompts.json` before opening omp there.
 
 **Job binding:**
 
-By default a job fires only in the session that created it — opening two pi sessions in the same directory won't double-fire schedules. To make a job fire in every pi session in this project on this profile (useful for hand-edited project-wide cron), remove its `session` field from the project's job file (see **Storage**; `cwd` in the file identifies the project).
+By default a job fires only in the session that created it — opening two omp sessions in the same directory won't double-fire schedules. To make a job fire in every omp session in this project on this profile (useful for hand-edited project-wide cron), remove its `session` field from the project's job file (see **Storage**; `cwd` in the file identifies the project).
 
 Toggle the default for new jobs in `/schedule-prompt → Settings → Bind new jobs to session`. Flipping only affects future jobs.
 
-**Heads up:** schedules only fire while a pi session is open in this directory; nothing is queued. A `daily 9am` cron only fires on days at least one pi is open at 9am.
+**Heads up:** schedules only fire while an omp session is open in this directory; nothing is queued. A `daily 9am` cron only fires on days at least one omp is open at 9am.
 
 **Scheduler:**
 
@@ -200,7 +215,7 @@ Toggle the default for new jobs in `/schedule-prompt → Settings → Bind new j
 
 **Execution:**
 
-- Sends scheduled prompt as user message to Pi agent
+- Sends scheduled prompt as a user message to the omp agent (or runs it in a fresh omp session when `model` is set)
 - Displays custom message showing what was triggered
 - Updates job statistics after each run
 
@@ -217,7 +232,7 @@ Toggle the default for new jobs in `/schedule-prompt → Settings → Bind new j
 - Shows: status icon, name, schedule (human-readable), prompt (truncated), next run, last run, run count
 - Human-readable formatting: "every minute", "daily", "Feb 13 15:30" instead of raw cron/ISO
 - Auto-refreshes every 30 seconds
-- Visibility togglable via `/schedule-prompt → Settings`; persists across sessions (and package upgrades) in `<cwd>/.pi/schedule-prompts-settings.json` (trusted projects only), with `<agentDir>/schedule-prompts-settings.json` as the global default
+- Visibility togglable via `/schedule-prompt → Settings`; persists across sessions (and package upgrades) in `<cwd>/.omp/schedule-prompts-settings.json` (trusted projects only), with `<agentDir>/schedule-prompts-settings.json` as the global default
 - Status icons: `✓` enabled, `✗` disabled, `⟳` running, `!` error
 
 ## Examples
@@ -255,13 +270,11 @@ Toggle the default for new jobs in `/schedule-prompt → Settings → Bind new j
   → schedule="15m", type=idle
 ```
 
-An idle job fires once you have been inactive for its duration, as soon as the agent is idle. Idle means pi has fully settled (its `agent_settled` event): no run, retry, compaction or queued follow-up is in progress.
+An idle job fires once you have been inactive for its duration, as soon as the agent is idle. Idle means omp has fully settled: no run, retry, compaction or queued follow-up is in progress. omp reports this through `agent_end` with `willContinue` false (the extension tracks the non-terminal settles itself).
 
 The clock measures your inactivity. It starts at session start and restarts when you send a message (counted from when that turn settles), abort a run, run a `!` command, or close a dialog such as the `/schedule-prompt` menus. Turns started by scheduled jobs and open question dialogs (select, confirm, input, editor) pause it but don't restart it, so a 5-minute heartbeat job can't keep a 15-minute idle job from firing. Overlays don't pause it, so a long-lived panel can't block idle jobs; in the Jobs view each key press restarts the clock, and its add flow pauses it like a question dialog. If an idle job comes due during such a turn, it fires right after that turn. A job you add or re-enable waits its full duration from that moment.
 
-It fires **once per idle stretch**. After it fires, it waits for your next message, `!` command or abort before it can fire again (closing a dialog only restarts the clock), so neither its own turn nor other scheduled jobs re-arm it. Reloading, resuming, forking or restarting pi starts a new stretch. Slash commands that open no dialog are not seen as activity. Combine it with `model` to run the maintenance in a subagent and keep your chat untouched.
-
-You don't need an idle job to keep the prompt cache warm. Pi does that natively (the `cacheWarming` setting, default `"idle"`).
+It fires **once per idle stretch**. After it fires, it waits for your next message, `!` command or abort before it can fire again (closing a dialog only restarts the clock), so neither its own turn nor other scheduled jobs re-arm it. Reloading, resuming, forking or restarting omp starts a new stretch. Slash commands that open no dialog are not seen as activity. Combine it with `model` to run the maintenance in a subagent and keep your chat untouched.
 
 ### Heartbeat monitoring
 
@@ -302,10 +315,10 @@ npx tsc --noEmit
 npm test
 ```
 
-**Test with Pi:**
+**Test with omp:**
 
 ```bash
-pi -e ./src/index.ts
+omp -e ./src/index.ts
 ```
 
 ## Project Structure
@@ -322,6 +335,8 @@ src/
     cron-widget.ts  # Live status widget below editor
   index.ts          # Extension entry point
 ```
+
+Tests live in `test/` and run with Bun (omp's runtime): `bun ./node_modules/vitest/vitest.mjs run`.
 
 ## License
 

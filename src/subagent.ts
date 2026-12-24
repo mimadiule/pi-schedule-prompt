@@ -27,6 +27,8 @@ export interface RunSubagentOptions {
   extensions?: boolean | string[];
   /** If true, load all skills. If an array, only those named. Default undefined (none). */
   skills?: boolean | string[];
+  /** Explicit extension module paths to load in addition to discovered ones. */
+  extensionPaths?: string[];
 }
 
 export function resolveModel(
@@ -97,36 +99,21 @@ async function settleWithin(p: Promise<unknown>, ms: number, what: string): Prom
 }
 
 /**
- * Tear a finished subagent session down the way pi tears down its own
- * sessions (AgentSessionRuntime.teardownCurrent): settle any in-flight run,
- * let loaded extensions run their `session_shutdown` handlers (MCP servers,
- * child processes, timers), then dispose. `dispose()` alone does not emit
- * `session_shutdown`. The shutdown emit mirrors pi's internal
- * `emitSessionShutdownEvent` (hasHandlers + emit), which pi does not export.
- * Each awaited step is time-bounded and the function never throws, so a
- * successful run's result is always returned.
+ * Tear a finished subagent session down: settle any in-flight run, then
+ * dispose. omp's `dispose()` emits `session_shutdown` to bound extensions and
+ * waits for their handlers (MCP servers, child processes, timers) before
+ * resolving. Each awaited step is time-bounded and the function never throws,
+ * so a successful run's result is always returned.
  */
-async function teardownSubagentSession(
-  session: AgentSession,
-  extensionsLoaded: boolean,
-): Promise<void> {
+async function teardownSubagentSession(session: AgentSession): Promise<void> {
   await settleWithin(session.abort(), TEARDOWN_STEP_TIMEOUT_MS, "abort");
-  if (extensionsLoaded) {
-    try {
-      const runner = session.extensionRunner;
-      if (runner?.hasHandlers("session_shutdown")) {
-        await settleWithin(
-          runner.emit({ type: "session_shutdown" }),
-          TEARDOWN_STEP_TIMEOUT_MS,
-          "extension shutdown",
-        );
-      }
-    } catch (err) {
-      console.warn("[pi-schedule-prompt] Subagent extension shutdown failed:", err);
-    }
-  }
+  // omp's dispose() emits session_shutdown to bound extensions itself; await it
+  // (bounded) so async cleanup completes before the run returns.
   try {
-    session.dispose();
+    const disposing = session.dispose();
+    if (disposing && typeof disposing.then === "function") {
+      await settleWithin(disposing, TEARDOWN_STEP_TIMEOUT_MS, "dispose");
+    }
   } catch (err) {
     console.warn("[pi-schedule-prompt] Subagent session dispose failed:", err);
   }
@@ -179,6 +166,7 @@ export async function runSubagentOnce(
       noSkills: !isEnabled(options.skills),
       noPromptTemplates: true,
       noThemes: true,
+      ...(options.extensionPaths?.length && { additionalExtensionPaths: options.extensionPaths }),
       ...(extList && {
         extensionsOverride: (base) => ({
           ...base,
@@ -223,9 +211,9 @@ export async function runSubagentOnce(
 
     let onAbort: (() => void) | undefined;
     let unsubscribe: (() => void) | undefined;
-    // omp binds preloaded extensions inside createAgentSession, so any
-    // extension loaded here has already seen session_start and needs
-    // session_shutdown in teardown.
+    // omp binds preloaded extensions inside createAgentSession, but only host
+    // modes emit session_start; SDK sessions must emit it themselves so loaded
+    // extensions initialize.
     const extensionsBound = isEnabled(options.extensions);
     try {
       if (signal?.aborted) return { ok: false, error: ABORTED_BEFORE_START };
@@ -235,6 +223,14 @@ export async function runSubagentOnce(
           session.abort().catch(() => {});
         };
         signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      if (extensionsBound) {
+        if (signal?.aborted) return { ok: false, error: ABORTED_BEFORE_START };
+        const runner = session.extensionRunner;
+        if (runner?.hasHandlers("session_start")) {
+          await runner.emit({ type: "session_start" });
+        }
       }
 
       let buffered = "";
@@ -260,7 +256,7 @@ export async function runSubagentOnce(
       if (signal && onAbort) {
         signal.removeEventListener("abort", onAbort);
       }
-      await teardownSubagentSession(session, extensionsBound);
+      await teardownSubagentSession(session);
     }
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };

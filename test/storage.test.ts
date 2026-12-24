@@ -11,9 +11,16 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CronStorage, projectKey } from "../src/storage.js";
 import type { CronJob } from "../src/types.js";
+
+// omp's real entry module needs the Bun runtime (bun:sqlite, native addons);
+// storage only reads two helpers from it, so stand them in directly.
+vi.mock("@oh-my-pi/pi-coding-agent", () => ({
+  getAgentDir: () => process.env.PI_CODING_AGENT_DIR ?? "/tmp/agent",
+}));
+vi.mock("@oh-my-pi/pi-utils", () => ({ CONFIG_DIR_NAME: ".omp" }));
 
 function exampleJob(overrides: Partial<CronJob> = {}): CronJob {
   return {
@@ -54,10 +61,10 @@ describe("CronStorage — per-project store in the agent dir", () => {
   });
 
   const projectsDir = () => join(agentDir, "schedule-prompts", "projects");
-  const legacyPath = (cwd: string) => join(cwd, ".pi", "schedule-prompts.json");
+  const legacyPath = (cwd: string) => join(cwd, ".omp", "schedule-prompts.json");
 
   function writeLegacy(cwd: string, jobs: CronJob[]) {
-    mkdirSync(join(cwd, ".pi"), { recursive: true });
+    mkdirSync(join(cwd, ".omp"), { recursive: true });
     writeFileSync(legacyPath(cwd), JSON.stringify({ jobs, version: 1 }));
   }
 
@@ -68,7 +75,7 @@ describe("CronStorage — per-project store in the agent dir", () => {
     const file = join(projectsDir(), `${projectKey(projectA)}.json`);
     expect(storage.getStorePath()).toBe(file);
     expect(JSON.parse(readFileSync(file, "utf-8")).cwd).toBe(projectA);
-    expect(existsSync(join(projectA, ".pi"))).toBe(false);
+    expect(existsSync(join(projectA, ".omp"))).toBe(false);
   });
 
   it("keeps projects apart: a shared job in one project does not load in another", () => {
@@ -78,7 +85,7 @@ describe("CronStorage — per-project store in the agent dir", () => {
     expect(new CronStorage(projectA).getAllJobs().map((j) => j.name)).toEqual(["only-a"]);
   });
 
-  it("maps a symlinked path to the same store as its target", () => {
+  it.skipIf(process.platform === "win32")("maps a symlinked path to the same store as its target", () => {
     const link = join(root, "link-to-a");
     symlinkSync(projectA, link);
     new CronStorage(projectA).addJob(exampleJob({ name: "via-target" }));
@@ -146,7 +153,7 @@ describe("CronStorage — per-project store in the agent dir", () => {
   });
 
   it("reports a malformed legacy store as failed and leaves the store empty", () => {
-    mkdirSync(join(projectA, ".pi"), { recursive: true });
+    mkdirSync(join(projectA, ".omp"), { recursive: true });
     writeFileSync(legacyPath(projectA), "{ not json");
     const storage = new CronStorage(projectA);
 
